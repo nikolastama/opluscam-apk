@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""EXPERIMENTAL: build OnePlus's camera as one ordinary APK: no root, no module, nothing flashed.
+
+    python3 tools/apk/build_apk.py --dump <dump root> --out out/apk --apktool apktool.jar \
+        --sdk <android sdk> --keystore test.jks --ks-alias test
+
+The keystore password is read from OPLUS_CAMERA_KS_PASS. How the APK works and what it can't do is in
+docs/APK.md. Steps:
+
+    code_patches.py   the app's and SDK's code
+    guard.py          calls that Android may refuse
+    native.py         the engine's libraries
+    src/              the port's own classes
+"""
+
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import zipfile
+import zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+import app_blobs as A  # noqa: E402
+import build_module as M  # noqa: E402
+import code_patches as C  # noqa: E402
+import guard as G  # noqa: E402
+import native as N  # noqa: E402
+import patches as P  # noqa: E402
+
+LIB = 'lib/arm64-v8a/'
+DATE = (1981, 1, 1, 1, 1, 2)
+# without these there is no OnePlus processing at all
+ENGINE = ('libAlgoInterface.so', 'libAlgoProcess.so', 'libAPSClient-cmd-jni.so')
+# DSP programs of other parts of the phone (sound)
+NOT_CAMERA_DSP = ('lhdc_', 'nlc_', 'libktveffect', 'libtfadsp')
+# QNN's recorder for debugging; nothing names it
+DEBUG_LIBS = ('libQnnSaver.so',)
+# steps that this port never runs, with their models: the driver develops the photos (Photo.java), so there
+# are no raw frames to merge; portraits take their depth from one lens (Portrait.java)
+UNUSED_LIBS = {
+    'libOPAlgoCamHybridRaw.so', 'libhybridraw_tuningparams.so', 'libremosaic_wrapper.so', 'libarcsoft_tfm.so',
+    'libarcsoft_turbo_raw.so', 'libarcsoft_turbo_hdr_grf.so', 'libarcsoft_turbo_hdr_raw.so',
+    'libarcsoft_turbo_hdr_raw_front.so', 'libarcsoft_turbo_fusion_raw_super_night.so',
+    'libarcsoft_turbo_fusion_raw_portrait_super_night.so', 'libarcsoft_long_exposure_capture.so',
+    'libarcsoft_dualcam_bokeh_image.so', 'libarcsoft_dualcam_bokeh_preview.so', 'libarcsoft_dualcam_bokeh_api.so',
+    'libhyperlapse.so',
+}
+UNUSED_DATA = (
+    'livephoto_coverenhancer/',  # the Gallery's, see app_blobs.txt
+    'hybridraw_models/',
+)
+
+
+# ---------------------------------------------------------------- code
+
+
+def patch_code(args, dump, sdk, work):
+    """the patched app, SDK and framework classes -> app.apk, sdk.jar, stubs.jar"""
+    port = [C.own_name, C.sdk_name, C.resource_names, C.data_paths]
+    app = [f for f in M.APP_PATCHES if f is not P.camera_drop_embedded_libs]
+
+    parts = {
+        'stubs': (REPO / 'prebuilt/oplus-camera-stubs.jar', [*M.STUBS_PATCHES, C.natives_without_library]),
+        'sdk': (M.src(dump, M.SDK_SRC), [
+            *M.SDK_PATCHES, C.own_paths, C.sdk_name, C.data_paths, C.calls_to_other_apps, C.readable_log,
+            C.offered_streams, C.full_size_streams, C.driver_operation, C.helper_streams, C.stream_formats,
+            C.ten_bit_readers,
+            C.one_lens_portrait, C.photo_plan, C.hdr_sessions, C.raw_colours, C.photo_streams, C.no_statistics,
+            C.driver_flash, C.plain_time_lapse, C.high_speed_readers,
+        ]),
+        'app': (M.src(dump, M.APK_SRC), [
+            *app, *port, C.refused_calls, C.hdr_photos, C.any_gallery, C.no_embedded_gallery, C.plain_live_photo,
+            C.live_photo_ends_at_the_tap, C.live_photo_preview, C.work_files, C.no_statistics, C.no_scanner_app,
+            C.slow_motion_rates, C.driver_flash, C.plain_time_lapse, C.calls_to_other_apps, C.readable_log, C.manifest,
+        ]),
+    }
+
+    def decode(name):
+        M.run(*M.JAVA, '-jar', args.apktool, 'd', '-f', '-o', work / name, parts[name][0])
+        for f in parts[name][1]:
+            print(f'  {name}: {f.__name__}: {f(work / name)}')
+
+    def assemble(name):
+        M.run(*M.JAVA, '-jar', args.apktool, 'b', work / name, '-o', work / CODE[name])
+
+    with cf.ThreadPoolExecutor(3) as ex:
+        list(ex.map(decode, parts))
+        print('  sdk:', C.drop_shadowed(work / 'sdk', work / 'stubs'), 'unused')
+        print('  app:', C.drop_shadowed(work / 'app', work / 'stubs', work / 'sdk'), 'unused')
+        # the bundled framework classes count as Android: they pass its errors on
+        api, ours = G.Api(platform(sdk)), G.class_names(work / 'sdk', work / 'app')
+        for name in ('sdk', 'app'):
+            print(f'  {name}: guard:', G.guard(work / name, api, ours))
+        list(ex.map(assemble, parts))
+
+
+def newest(folders):
+    return max(folders, key=lambda p: [int(x) for x in re.findall(r'\d+', p.name)])
+
+
+def platform(sdk):
+    return newest((sdk / 'platforms').glob('android-*'))
+
+
+CODE = {'stubs': 'stubs.jar', 'sdk': 'sdk.jar', 'app': 'app.apk'}
+
+
+def compile_port(sdk, work):
+    """the port's own classes as a dex file"""
+    android = platform(sdk) / 'android.jar'
+    tools = newest((sdk / 'build-tools').iterdir())
+    classes, out = work / 'classes', work / 'portdex'
+    out.mkdir()
+    M.run(
+        shutil.which('javac') or 'javac', '-nowarn', '-XDignore.symbol.file', '-source', '17', '-target', '17',
+        '-encoding', 'utf-8', '-cp', android, '-sourcepath', HERE / 'stubs', '-d', classes,
+        *sorted((HERE / 'src').rglob('*.java')),
+    )
+    M.run(
+        'java', '-cp', tools / 'lib/d8.jar', 'com.android.tools.r8.D8', '--release', '--min-api', '34',
+        '--lib', android, '--classpath', classes, '--output', out, *sorted((classes / C.PORT).glob('*.class')),
+    )
+    return (out / 'classes.dex').read_bytes()
+
+
+# ---------------------------------------------------------------- libraries
+
+
+def engine_files(dump, work):
+    """copies of the engine's own files (app_blobs.txt), with the module's fixes"""
+    blobs = work / 'blobs'
+    for r in A.paths():
+        (blobs / r).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(M.src(dump, r), blobs / r)
+    # not REPLACE_NEEDED: that is for LineageOS's library versions, here OnePlus's own come along
+    A.REPLACE_NEEDED.clear()
+    for r in A.fixups():
+        print(f'  {r}: {", ".join(A.fix(r, blobs / r))}')
+    return blobs
+
+
+def app_libraries(dump, work):
+    """the camera app's libraries and the bridges between the SDK and the engine"""
+    libs = work / 'libs'
+    libs.mkdir()
+    for s, d, _ in json.loads((HERE.parent / 'selection.json').read_text()):
+        if s not in M.SKIP and d not in M.SKIP and d.endswith('.so') and '/lib64/' in d:
+            shutil.copyfile(M.src(dump, s), libs / Path(d).name)
+    P.apsclient_force_java_heif(libs / 'libAPSClient-cmd-jni.so')
+    with zipfile.ZipFile(M.src(dump, M.APK_SRC)) as z:
+        for n in z.namelist():
+            if n.startswith(LIB) and n.endswith('.so'):
+                (libs / Path(n).name).write_bytes(z.read(n))
+    return sorted(libs.iterdir())
+
+
+def libraries(dump, app, engine):
+    """every native library of the APK: name -> bytes, {name in the APK: real name}, names left out"""
+    app = {p.name: N.convert(p.read_bytes()) for p in app}
+    engine = {p.name: N.convert(p.read_bytes()) for p in engine}
+    engine['libAlgoProcess.so'] = N.optional_tone_curve(N.one_lens_portrait(engine['libAlgoProcess.so']))
+    engine['libAlgoInterface.so'] = N.colour_long_exposure(engine['libAlgoInterface.so'])
+    # different libraries of one name, which on a ROM sit in different folders
+    engine, users = N.rename(engine, 'libwatermark_photo.so', 'libwatermark_engin.so')
+    print(f"  engine's libwatermark_photo.so renamed in {' '.join(users)}")
+    # two versions; the ROM's own has every function of the camera app's
+    engine['libODNN.so'] = N.convert((dump / 'odm/lib64/libODNN.so').read_bytes())
+    libs = {**app, **engine}
+    # the camera app's libmpbase.so has functions the others lack
+    libs['libmpbase.so'] = app['libmpbase.so']
+    byname = [dump / f for f in ('odm/lib64', 'system_ext/lib64')]
+    for p in byname[0].glob('libQnn*.so'):
+        if p.name not in DEBUG_LIBS:
+            libs[p.name] = N.convert(p.read_bytes())
+    new = libs
+    while more := {n: d for n, d in N.opened_by_name(new, byname).items() if n not in libs}:
+        libs.update(more)
+        new = more
+    before = set(libs)
+    libs = N.without(libs, UNUSED_LIBS)
+    print(f'  unused, left out: {" ".join(sorted(before - set(libs)))}')
+    # Android's own copies first, and its C++ runtime instead of the older one that the camera app
+    # carries: all of these share one namespace in an app, and the engine needs the newer functions
+    folders = [dump / f for f in ('system/system/lib64', 'system_ext/lib64', 'odm/lib64', 'vendor/lib64')]
+    libs['libc++.so'] = (folders[0] / 'libc++.so').read_bytes()
+    platform = {n for n, d in libs.items() if N.PLATFORM_ONLY & set(N.closure({n: d}, folders))}
+    every = N.closure({n: d for n, d in libs.items() if n not in platform}, folders)
+    bad = N.unloadable(every)
+    use, queue = set(), [n for n in libs if n not in platform | bad]
+    while queue:
+        n = queue.pop()
+        if n not in use:
+            use.add(n)
+            queue += [k for k in (N.elf(every[n]) or ([],))[0] if k in every]
+    lost = sorted((platform | bad) & set(libs))
+    if need := set(ENGINE) - use:
+        raise ValueError(f"the engine can't load: {sorted(need)}")
+    out, names = N.lib_names({n: every[n] for n in sorted(use)})
+    if still := N.unloadable(out):
+        raise ValueError(f"can't load: {sorted(still)}")
+    return out, names, lost
+
+
+# ---------------------------------------------------------------- data
+
+
+def data_files(dump, blobs):
+    """(path below the app's files folder, file) of everything the camera reads below
+    /odm/etc/camera, the white balance tables and the DSP's programs"""
+    # the ROM's own files there are needed too: the app sees only its copy of the folder
+    base = 'odm/etc/camera/'
+    out = {}
+    root = next(r for r in (dump / 'odm/odm/etc/camera', dump / 'odm/etc/camera') if r.is_dir())
+    for p in sorted(root.rglob('*')):
+        rel = p.relative_to(root).as_posix()
+        if p.is_file() and not rel.startswith(UNUSED_DATA):
+            out[base + rel] = p
+    for r in A.paths():
+        if r.startswith(base) and not r.removeprefix(base).startswith(UNUSED_DATA):
+            out[r] = blobs / r
+    for p in (dump / 'odm/lib/rfsa/adsp').iterdir():
+        if not p.name.startswith(NOT_CAMERA_DSP):
+            out[f'odm/lib/rfsa/adsp/{p.name}'] = p
+    for p in (dump / 'odm/lib64/camera').iterdir():  # read by libAlgoInterface
+        if p.name.startswith(('awb_parameter_', 'AIAWB_')):
+            out[f'odm/lib64/camera/{p.name}'] = p
+    return sorted(out.items())
+
+
+# streams of a camera mode that only the raw-to-image service can use, see Photo.java
+RAW_STREAMS = {'raw_output', 'raw16_output', 'raw16_debug_3a_sync', 'capture_raw', 'capture_raw10_dol', 'capture_raw_dol',
+               'capture_raw10_fullsize', 'capture_raw_mfnr'}
+IMAGE_STREAMS = {'capture', 'capture_yuv'}
+# these stand for several cameras
+GROUPS = {
+    'rear_sat': ('rear_main', 'rear_wide', 'rear_tele'),
+    'rear_dual_sat': ('rear_main', 'rear_wide'),
+}
+# Portrait: these measure depth for the picture of `rear_main`, see Portrait.java
+DEPTH_CAMERAS = {'rear_wide', 'rear_ultra_wide', 'rear_wide_master'}
+
+
+def image_streams(case, streams):
+    """One mode's streams without the raw ones, but with an image stream for each camera that takes photos.
+
+    `capture_meta` goes too: in this private stream the driver hands OnePlus's own app the settings
+    of each photo frame. An ordinary app gets it without time stamps, so the photo engine would wait
+    for ever. Without the stream, the camera SDK takes the settings from Android's CaptureResult."""
+    # The window with an overview at high zoom: the driver gives an ordinary app no images for it, and never
+    # finishes a photo after they were asked for.
+    streams = [stream for stream in streams if 'preview_in_preview' not in stream]
+    # the raw files (DNG) of the Pro mode
+    raw = RAW_STREAMS - {'raw16_output'} if case.startswith('professional') else RAW_STREAMS
+    pairs = [pair for stream in streams for pair in stream.items()]
+    if case.startswith('professional'):
+        # a raw stream of the whole zoom range shows the main camera only: one for each camera
+        pairs = [(kind, one) for kind, camera in pairs
+                 for one in (GROUPS.get(camera, (camera,)) if kind == 'raw16_output' else (camera,))]
+    if case.startswith('portrait_'):
+        pairs = [pair for pair in pairs if pair[1] not in DEPTH_CAMERAS]
+    kept = [(kind, camera) for kind, camera in pairs if kind not in raw and kind != 'capture_meta']
+    served = {camera for kind, camera in kept if kind in IMAGE_STREAMS}
+    for kind, camera in pairs:
+        if kind in RAW_STREAMS and camera not in served:
+            for one in GROUPS.get(camera, (camera,)):
+                if one not in served:
+                    kept.append(('capture_yuv', one))
+                    served.add(one)
+    return [{kind: camera} for kind, camera in kept]
+
+
+def stream_config(d):
+    """OnePlus's list of streams for each camera mode, changed by image_streams()"""
+    text = d.decode('utf-8')
+    head, name, rest = text.partition('"usecase_info"')
+    end = re.search(r'\n\s*\}', rest).start()
+    cases, n = re.subn(
+        r'"(\w+)"\s*:\s*(\[[^\]]*\])',
+        lambda m: f'"{m[1]}":{json.dumps(image_streams(m[1], json.loads(m[2])))}',
+        rest[:end],
+    )
+    text = head + name + cases + rest[end:]
+    # Portrait with one lens, see Portrait.java
+    text, lenses = re.subn(r'("mode_cameraType_sensor_number"\s*:\s*)\{[^}]*\}[^\n]*\n\s*\}', r'\1{}', text)
+    if n != len(json.loads(text)['usecase_info']) or 'capture_meta":' in cases or lenses != 1:
+        raise ValueError('the lists of streams look different')
+    return text.encode('utf-8')
+
+
+def master_tones(d):
+    """Master's settings without its look and its output curve.
+
+    They turn the flat picture that the driver gives to OnePlus's own app into a normal one. The
+    port's picture is normal already. Saturation, contrast, warmth and vignette stay."""
+    text, n = re.subn(rb'(?m)^(LMT|ODT)( *= )1', rb'\g<1>\g<2>0', d)
+    if n != 4:
+        raise ValueError(f"{n} switches in Master's settings")
+    return text
+
+
+def data_bytes(p):
+    d = p.read_bytes()
+    if p.name in ('SimTool_Master.ini', 'SimTool_Photo_Master.ini'):
+        return master_tones(d)
+    if p.name == 'camera_unit_config':
+        return stream_config(d)
+    # DSP programs are signed, so they stay as they are
+    return N.convert(d) if p.suffix == '.so' and 'rfsa' not in p.parts else d
+
+
+def package(native, names, data):
+    """({file below lib/: bytes}, the list that Port.link() reads)
+
+    Android's installer unpacks lib/*.so, so the data files go there too, as lib<content>.so: no
+    unpacking by the app, and equal files are stored once.
+    """
+    files, links = dict(native), []
+    links += [(n, f'odm/lib64/{names.get(n, n)}') for n in native]
+    for path, p in data:
+        d = data_bytes(p)
+        n = f'lib_{hashlib.sha256(d).hexdigest()[:16]}.so'
+        files[n] = d
+        links.append((n, path))
+    links.sort(key=lambda x: (x[1].rpartition('/')[0], x[1]))
+    if clash := {p for _, p in links if sum(q == p for _, q in links) > 1}:
+        raise ValueError(f'two files at {clash}')
+    if odd := [n for n in files if not re.fullmatch(r'lib[\w.+=,-]+\.so', n, re.A)]:
+        raise ValueError(f"Android wouldn't unpack {odd}")
+    return files, ''.join(f'{n}\t{p}\n' for n, p in links).encode()
+
+
+# ---------------------------------------------------------------- the APK
+
+
+def deflate(item):
+    name, data = item
+    c = zlib.compressobj(9, zlib.DEFLATED, -15, 9)
+    z = c.compress(data) + c.flush()
+    if len(z) >= len(data):
+        return name, zipfile.ZIP_STORED, zlib.crc32(data), len(data), data
+    return name, zipfile.ZIP_DEFLATED, zlib.crc32(data), len(data), z
+
+
+def add_entries(z, items):
+    """append files to an open zip, compressing on several cores (zipfile itself uses one)"""
+    have = set(z.namelist())
+    with cf.ProcessPoolExecutor(max(2, (os.cpu_count() or 4) // 2)) as ex:
+        for name, method, crc, size, data in ex.map(deflate, items, chunksize=1):
+            if name in have:
+                raise ValueError(f'{name} is already in the APK')
+            i = zipfile.ZipInfo(name, DATE)
+            i.compress_type, i.CRC, i.file_size, i.compress_size = method, crc, size, len(data)
+            i.external_attr = 0o644 << 16
+            z.fp.seek(z.start_dir)
+            i.header_offset = z.fp.tell()
+            z.fp.write(i.FileHeader(False))
+            z.fp.write(data)
+            z.start_dir = z.fp.tell()
+            z.filelist.append(i)
+            z.NameToInfo[name] = i
+            z._didModify = True
+
+
+def dex_files(work, port_dex):
+    """all code in the order in which Android searches it: the parts that are shared libraries on a
+    ROM come before the app, as they do there"""
+
+    def number(n):
+        return int(re.sub(r'\D', '', n) or 1)
+
+    for part in CODE.values():
+        with zipfile.ZipFile(work / part) as z:
+            for n in sorted((x for x in z.namelist() if re.fullmatch(r'classes\d*\.dex', x)), key=number):
+                yield z.read(n)
+    yield port_dex
+
+
+def assemble(work, port_dex, files, links):
+    apk = work / 'unsigned.apk'
+    with zipfile.ZipFile(work / 'app.apk') as src, zipfile.ZipFile(apk, 'w') as dst:
+        for i in src.infolist():
+            # libraries come from `files`; the start-up profile doesn't match these dex files
+            if not i.filename.startswith(('lib/', 'assets/dexopt/')) and not re.fullmatch(r'classes\d*\.dex', i.filename):
+                dst.writestr(i, src.read(i), i.compress_type, 9)
+        code = ((f'classes{"" if k == 1 else k}.dex', d) for k, d in enumerate(dex_files(work, port_dex), 1))
+        add_entries(dst, code)
+        add_entries(dst, [('assets/port_files', links)])
+        add_entries(dst, ((LIB + n, files[n]) for n in sorted(files)))
+    return apk
+
+
+def sign(args, sdk, apk, final):
+    tools = newest((sdk / 'build-tools').iterdir())
+    aligned = apk.with_name('aligned.apk')
+    M.run(tools / f'zipalign{".exe" if os.name == "nt" else ""}', '-f', '4', apk, aligned)
+    signer = ('java', '-Xmx6g', '-jar', tools / 'lib/apksigner.jar')
+    M.run(
+        *signer, 'sign', '--ks', args.keystore, '--ks-key-alias', args.ks_alias,
+        '--ks-pass', 'env:OPLUS_CAMERA_KS_PASS', '--v1-signing-enabled', 'false',
+        '--v4-signing-enabled', 'false', '--out', final, aligned,
+    )
+    M.run(*signer, 'verify', '--min-sdk-version', '35', final)
+    aligned.unlink()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    for a in ('dump', 'out', 'apktool', 'sdk', 'keystore'):
+        ap.add_argument('--' + a, type=Path, required=True)
+    ap.add_argument('--ks-alias', required=True)
+    ap.add_argument('--keep-code', action='store_true', help='reuse the patched app and SDK of the last run')
+    ap.add_argument('--no-apk', action='store_true', help='stop before the APK is put together')
+    args = ap.parse_args()
+    if not args.no_apk and not os.environ.get('OPLUS_CAMERA_KS_PASS'):
+        ap.error('set the keystore password in OPLUS_CAMERA_KS_PASS')
+    dump, out, sdk = args.dump.resolve(), args.out.resolve(), args.sdk.resolve()
+    args.apktool, args.keystore = args.apktool.resolve(), args.keystore.resolve()
+    work = out / 'work'
+    if args.keep_code and not all((work / c).is_file() for c in CODE.values()):
+        ap.error('--keep-code: no finished code from an earlier run')
+    for old in work.iterdir() if work.is_dir() else ():
+        if not (args.keep_code and old.name in CODE.values()):
+            shutil.rmtree(old) if old.is_dir() else old.unlink()
+    work.mkdir(parents=True, exist_ok=True)
+
+    print('[1/4] code')
+    port_dex = compile_port(sdk, work)
+    if not args.keep_code:
+        patch_code(args, dump, sdk, work)
+
+    print('[2/4] libraries')
+    blobs = engine_files(dump, work)
+    native, names, lost = libraries(dump, app_libraries(dump, work), sorted((blobs / 'odm/lib64').glob('*.so')))
+    print(f'  {len(native)} libraries; left out, they need Android internals: {" ".join(lost)}')
+
+    print('[3/4] data')
+    files, links = package(native, names, data_files(dump, blobs))
+    print(f'  {links.count(10)} files, {len(files)} different, {sum(map(len, files.values())) >> 20} MB')
+    if args.no_apk:
+        return
+
+    print('[4/4] APK')
+    final = out / 'OplusCam-experimental.apk'
+    sign(args, sdk, assemble(work, port_dex, files, links), final)
+    print(f'done: {final} ({final.stat().st_size >> 20} MB)')
+
+
+if __name__ == '__main__':
+    main()

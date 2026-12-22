@@ -1,0 +1,14 @@
+# OnePlus's files, build output and signing keys never go in the repo
+out/
+work/
+*.apk
+*.aab
+*.so
+*.zip
+*.jar
+!prebuilt/oplus-camera-stubs.jar
+*.jks
+*.keystore
+*.p12
+__pycache__/
+.ruff_cache/
