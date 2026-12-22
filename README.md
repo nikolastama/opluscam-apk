@@ -5,7 +5,7 @@
 OnePlus's camera app, its SDK, its processing engine and the engine's models, packed into a single app
 called `dev.opluscam.app`. It installs next to the stock camera and needs no other OnePlus package.
 
-**Status: experimental.** It works on a OnePlus 15 with the stock firmware (OxygenOS, Android 17, locked
+**Status: experimental.** It works on a OnePlus 15 with the stock firmware (ColorOS, Android 17, locked
 bootloader). It has not been tried on a custom ROM.
 
 ## Requirements
