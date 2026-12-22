@@ -7,7 +7,7 @@ Android's installer unpacks everything, and the camera asks for its permissions 
 start it also asks which gallery app should open when you tap the picture of the last photo. "Gallery app"
 in the menu of the camera's icon (long press) asks again.
 
-**Status: works on a OnePlus 15 with the stock firmware (OxygenOS, Android 17, locked bootloader).** It
+**Status: works on a OnePlus 15 with the stock firmware (ColorOS, Android 17, locked bootloader).** It
 has not been tried on a custom ROM. The log lines to look for carry the tag `OplusCamPort`.
 
 This is not a clean-room camera: the app, the engine and the models are OnePlus's files. The scripts
@@ -25,9 +25,11 @@ what follows from it, and what the port does about it:
 
 | Closed to ordinary apps | Instead |
 | --- | --- |
-| the service that turns raw frames into images; the stock camera merges raw frames for most photos | the driver develops the photo and merges several frames itself, with longer frames in dim light (`Photo.java`); OnePlus's engine does the rest: faces, filters, depth, scaling, watermark |
+| the service that turns raw frames into images, the last step after OnePlus's engine has merged them | a library of the port with the same interface, which does this step on the phone's GPU (`isp/`, see below). For Master, Hi-Res, Long exposure and a held shutter button the driver develops the photo (`Photo.java`) |
+| the exposure and the extra values that the driver gives the stock camera's raw frames | set and filled in by the port (`Raw.java`) |
+| raw frames with two exposures at once | a series of frames, with darker ones where the engine plans them. In scenes with very bright parts at 1x, those have less detail than the stock camera's |
 | pictures without tones and colours applied | Master's own look is left out where it would come on top of the driver's (`master_tones()`) |
-| 10-bit photos, from which the stock camera makes its HDR photos | one small HLG image from the driver before each photo; from the two the port computes the gain map of an Ultra HDR photo (`Hdr.java`). Master makes its own. No gain map: Long exposure, flash "On", and scenes without bright parts |
+| 10-bit photos, from which the stock camera makes its HDR photos | the port makes the gain map of an Ultra HDR photo (`Hdr.java`): for photos from raw frames from the light in the picture, as the stock camera's maps have it; for others from a small HLG image that the driver takes right before the photo. Master makes its own. No gain map: Long exposure |
 | photos with every pixel of the sensor (50 megapixels, 32 in front) | four pixels merged into one, 12 and 8 megapixels; the engine enlarges the photo to the size of the stock camera, but it has less detail in Hi-Res (`Streams.fit()`) |
 | the gyroscope data that steady the video of a live photo | the video isn't stabilised (`plain_live_photo()`) |
 | slow motion at 240 and 480 frames per second: the driver runs the sensor at 120 and repeats each frame | the menu offers 120 only (`Streams.offered()`) |
@@ -39,8 +41,7 @@ what follows from it, and what the port does about it:
 | OnePlus's scanner app | no tile for it; Text mode straightens documents by itself |
 | brightness boost, screen control, system settings and properties | refused calls are logged and ignored (`Safe.java`) |
 
-In very dark scenes the stock camera's photos have less noise: its engine merges more frames, before
-they are developed. Raw photos (DNG) carry no small preview image.
+Raw photos (DNG) carry no small preview image.
 
 OnePlus's HEIF converter and writer need Android's internals; the Java HEIF path is used, as in the
 [root module](https://github.com/nikolastama/oplus-camera-los). OnePlus's usage statistics are off.
@@ -51,12 +52,27 @@ OnePlus's HEIF converter and writer need Android's internals; the Java HEIF path
 | --- | --- |
 | package `com.oplus.camera` | `dev.opluscam.app`; the SDK and the camera service are still told the stock name (`code_patches.py`) |
 | SDK and framework classes are shared libraries | dex files in front of the app's own; classes that are there twice are dropped |
-| libraries and models for steps that never run here (merging raw frames, depth from two lenses) | left out: `UNUSED_LIBS`, `UNUSED_DATA` in `build_apk.py` |
+| libraries and models for steps that never run here (Hi-Res from raw frames, depth from two lenses) | left out: `UNUSED_LIBS`, `UNUSED_DATA` in `build_apk.py` |
 | libraries, models and tables on `/odm` and `/system_ext` | all in the APK's `lib/` folder under names that Android's installer unpacks, equal files once; `Port.prepare()` links them to the names the engine expects |
 | `/odm/etc/camera`, `/odm/lib64`, `/odm/lib/rfsa/adsp` in the native code | file descriptors 0, 1 and 2, opened before any of the camera's code runs (`native.py`) |
 | vendor library loading (`android_load_sphal_library`) | `dlopen` |
 | work files in hidden folders of the shared Pictures | in the app's own folder (`Port.workFolder()`) |
 | hidden framework methods, allowed by a system file | allowed at start (`HiddenApi.java`) |
+
+### From raw frames to a photo
+
+1. The camera sends the engine's series of raw frames. `Raw.java` sets their exposure: normal frames get the
+   light that the driver gives the stock camera, with a longer exposure time in dim light; darker ones are
+   exposed by hand. The results get the values that the engine looks for: step, gain, colours, zoom.
+2. OnePlus's engine merges the frames into a 10-bit picture (`libarcsoft_turbo_hdr_raw.so` and others).
+3. The engine hands that picture to the camera service for the last step. `native.py` changes the engine's
+   library so that it asks `libport_isp.so` instead, which is built from `isp/`. It never talks to the real
+   service. The step takes about 0.1 s: crop and zoom, tones, sharpness, 8 bits without banding.
+4. The engine does the rest: faces, filters, depth, watermark, JPEG.
+
+The tones (`TARGET` and `CURVE` in `isp/develop.cpp`) were measured, from photos of the same scenes with both
+cameras. All of these were taken indoors, by lamp light and by daylight from a window. There, the brightness is
+within a few levels of the stock camera's. In sunshine it has not been compared yet, nor with strong greens and blues.
 
 The build stops if a library can't be linked, the engine is missing, or a file has a name that Android
 wouldn't unpack.
@@ -69,10 +85,10 @@ about a quarter smaller, but the app would have to unpack everything itself at t
 You need:
 
 - the ColorOS firmware `CPH2745_11.C.86` for the OnePlus 15, with the partitions `my_product`, `odm`,
-  `system_ext` and `system` extracted (any payload dumper that extracts the images works)
+  `system_ext`, `system` and `vendor` extracted (any payload dumper that extracts the images works)
 - Python 3.12, and a JDK 17 with `java` on the `PATH`
 - [apktool](https://apktool.org) 2.12 or newer
-- the Android SDK's build-tools and platform 35
+- the Android SDK's build-tools, platform 35 and NDK (r28)
 - a signing keystore of your own. Its password is read from the environment variable `OPLUS_CAMERA_KS_PASS`.
   Keep the key: Android installs an update only if it is signed with the same one.
 

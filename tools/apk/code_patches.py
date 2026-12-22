@@ -471,8 +471,14 @@ def photo_plan(root):
         rf'    invoke-static {{\2}}, L{PORT}/Photo;->request({proxy})V\n\n\1',
         t[start:end],
     )
-    if n != 2:
-        raise ValueError(f'{n} places that build a photo request')
+    tag = 'Lcom/oplus/ocs/camera/common/util/CameraRequestTag;'
+    body, k = re.subn(
+        rf'^(\.method public takePicture\({tag}[^\n]*\n    \.locals \d+\n)',
+        rf'\1\n    invoke-static/range {{p1 .. p1}}, L{PORT}/Photo;->begin({tag})V\n',
+        body,
+    )
+    if n != 2 or k != 1:
+        raise ValueError(f'{n} places that build a photo request, {k} beginnings')
     p.write_text(t[:start] + body + t[end:], encoding='utf-8', newline='\n')
 
     # the callback of the preview: its results are closed soon after, so Photo reads them at once
@@ -490,6 +496,21 @@ def photo_plan(root):
     if n != 1:
         raise ValueError(f'{n} places that receive the preview')
     return 'APSClient, Camera2Impl'
+
+
+def raw_results(root):
+    """the values of each photo frame are completed by Raw.java before the SDK sees them"""
+    p = Path(root) / 'smali/com/oplus/ocs/camera/producer/device/Camera2Impl$CaptureCallback.smali'
+    result = 'Landroid/hardware/camera2/TotalCaptureResult;'
+    t, n = re.subn(
+        rf'(\.method public onCaptureCompleted\([^\n]*{result}\)V\n    \.locals \d+\n)',
+        rf'\1\n    invoke-static {{p3}}, L{PORT}/Raw;->result({result})V\n',
+        p.read_text(encoding='utf-8'),
+    )
+    if n != 1:
+        raise ValueError(f'{n} places that receive a photo frame')
+    p.write_text(t, encoding='utf-8', newline='\n')
+    return 'Camera2Impl$CaptureCallback'
 
 
 def hdr_sessions(root):
@@ -580,6 +601,23 @@ def hdr_photos(root):
     )
     if n != 1:
         raise ValueError(f'{n} methods that write a photo')
+
+    # the method that all ways to save a photo end in
+    t, n = re.subn(
+        rf'(\.method public static \w+\(Landroid/net/Uri;\[B{buffer}JJ\)Z\n    \.locals \d+\n)',
+        rf"""\1
+    invoke-static/range {{p1 .. p6}}, L{PORT}/Hdr;->raw([B{buffer}JJ)[B
+
+    move-result-object p1
+
+    invoke-static/range {{p1 .. p4}}, L{PORT}/Hdr;->size([B{buffer}J)J
+
+    move-result-wide p3
+""",
+        t,
+    )
+    if n != 1:
+        raise ValueError(f'{n} methods that all photos pass')
     p.write_text(t, encoding='utf-8', newline='\n')
     return f'{data}, {held}, {size}, {time}, {kind[1]}'
 

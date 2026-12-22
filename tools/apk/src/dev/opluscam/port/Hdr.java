@@ -34,13 +34,15 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * HDR photos.
+ * HDR photos: a gain map (Ultra HDR) tells an HDR screen where a photo should shine, in the file layout of the
+ * stock camera. A screen or app without HDR shows the photo as before. There are two ways to it.
  *
- * On ColorOS the engine finds the brightness of the highlights while it merges raw frames, which is
- * closed to ordinary apps. But the camera driver gives every app 10-bit HLG images. So the camera takes
- * a small one through the same lens right before each photo. Where it is brighter than the finished
- * photo, the photo has lost highlights: the difference is saved with it as a gain map (Ultra HDR), in the
- * file layout of the stock camera. A screen or app without HDR shows the photo as before.
+ * Photos from raw frames: OnePlus's camera makes the map from the light in the scene, compared with the
+ * brightest spot. The same is done here, from the finished photo.
+ *
+ * Photos that the driver develops: it gives every app 10-bit HLG images. So the camera takes a small one
+ * through the same lens right before each photo. Where it is brighter than the finished photo, the photo has
+ * lost highlights: the difference is the gain map.
  */
 public final class Hdr {
     private static final Size FRAME = new Size(1920, 1440);
@@ -107,6 +109,10 @@ public final class Hdr {
     public static void createSession(CameraDevice camera, SessionConfiguration wanted) throws CameraAccessException {
         targets = Map.of();
         try {
+            if (hasRaw(wanted)) {
+                camera.createCaptureSession(wanted);
+                return;
+            }
             Map<Surface, OutputConfiguration> photos = photos(wanted);
             if (wanted.getSessionType() != SessionConfiguration.SESSION_HIGH_SPEED
                     && wanted.getSessionType() != MASTER_SESSION && !photos.isEmpty()) {
@@ -122,13 +128,28 @@ public final class Hdr {
         camera.createCaptureSession(wanted);
     }
 
+    static int format(Surface s) throws ReflectiveOperationException {
+        return (int) Class.forName("android.hardware.camera2.utils.SurfaceUtils")
+                .getMethod("getSurfaceFormat", Surface.class).invoke(null, s);
+    }
+
+    private static boolean hasRaw(SessionConfiguration session) throws ReflectiveOperationException {
+        for (OutputConfiguration output : session.getOutputConfigurations()) {
+            Surface s = output.getSurface();
+            if (s != null && (format(s) == ImageFormat.RAW10 || format(s) == ImageFormat.RAW_SENSOR)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** the streams of large 4:3 images, one for each lens */
     private static Map<Surface, OutputConfiguration> photos(SessionConfiguration session) throws ReflectiveOperationException {
         Class<?> utils = Class.forName("android.hardware.camera2.utils.SurfaceUtils");
         Map<Surface, OutputConfiguration> photos = new LinkedHashMap<>();
         for (OutputConfiguration output : session.getOutputConfigurations()) {
             Surface s = output.getSurface();
-            if (s != null && (int) utils.getMethod("getSurfaceFormat", Surface.class).invoke(null, s) == ImageFormat.YUV_420_888) {
+            if (s != null && format(s) == ImageFormat.YUV_420_888) {
                 Size size = (Size) utils.getMethod("getSurfaceSize", Surface.class).invoke(null, s);
                 // the front camera's are 3280 x 2464
                 if (size.getWidth() * size.getHeight() > LARGE_PHOTO
@@ -334,15 +355,20 @@ public final class Hdr {
      * @param time when the photo was taken, by the clock of the camera
      */
     public static byte[] photo(byte[] data, HardwareBuffer buffer, long size, long time, String format) {
-        short[] frame = targets.isEmpty() || !"jpeg".equalsIgnoreCase(format) ? null : frame(time);
-        if (frame == null) {
+        if (Raw.made(time) || targets.isEmpty() || !"jpeg".equalsIgnoreCase(format)) {
             return null;
         }
+        short[] frame = frame(time);
+        return frame == null ? null : withMap(data, buffer, size, frame);
+    }
+
+    /** the photo with a gain map, from the frame or from the photo itself; null if it can't have one */
+    private static byte[] withMap(byte[] data, HardwareBuffer buffer, long size, short[] frame) {
         try {
             if (data == null && buffer != null && !buffer.isClosed()) {
                 data = FormatConverter.getDataFromHardwareBuffer(buffer, size);
             }
-            if (data == null) {
+            if (data == null || data.length < 4 || (data[0] & 0xff) != 0xff || (data[1] & 0xff) != 0xd8) {
                 return null;
             }
             BitmapFactory.Options options = new BitmapFactory.Options();
@@ -360,11 +386,17 @@ public final class Hdr {
                 int p = pixels[i];
                 pixels[i] = ((p >> 16 & 255) * 54 + (p >> 8 & 255) * 183 + (p & 255) * 19) >> 8;
             }
-            int[] position = position(pixels, width, height, frame);
-            if (position == null) {
-                return null;
+            float most;
+            if (frame == null) {
+                data = Extras.without(data, "local.hdr.");
+                most = scene(pixels);
+            } else {
+                int[] position = position(pixels, width, height, frame);
+                if (position == null) {
+                    return null;
+                }
+                most = gain(pixels, position, frame, width);
             }
-            float most = gain(pixels, position, frame, width);
             for (int i = 0; i < pixels.length; i++) {
                 pixels[i] = 0xff000000 | pixels[i] * 0x10101;
             }
@@ -376,6 +408,57 @@ public final class Hdr {
             Log.w(Port.TAG, "HDR photo", e);
             return null;
         }
+    }
+
+    /** any photo that is about to be written: with a gain map if it was made from raw frames */
+    public static byte[] raw(byte[] data, HardwareBuffer buffer, long size, long time) {
+        byte[] more = Raw.made(time) ? withMap(data, buffer, size, null) : null;
+        return more == null ? data : more;
+    }
+
+    /** how long the photo from raw() is */
+    public static long size(byte[] data, HardwareBuffer buffer, long size) {
+        return data == null ? size : data.length;
+    }
+
+    /** log2 of the brightest gain in a photo from raw frames */
+    private static final float SCENE_LIMIT = 2;
+    private static final double SCENE_GAIN = 1.6;
+    private static final double SCENE_CURVE = 0.32;
+    /** this part of the photo is as bright as the brightest spot or less */
+    private static final double SCENE_BRIGHTEST = 0.98;
+    /** level of the finished photo -> level before the curve in isp/develop.cpp, which takes off the highlights */
+    private static final int[][] LEVELS = {{0, 0}, {11, 8}, {21, 16}, {30, 24}, {42, 34}, {61, 46}, {82, 58}, {105, 72},
+            {126, 88}, {149, 104}, {168, 122}, {183, 142}, {197, 165}, {210, 190}, {224, 215}, {240, 238}, {255, 255}};
+
+    /** brightness of each pixel -> its gain, 255 is the limit; returns the limit */
+    private static float scene(int[] pixels) {
+        double[] light = new double[256];
+        for (int i = 0, k = 0; i < 256; i++) {
+            while (i > LEVELS[k + 1][0]) {
+                k++;
+            }
+            double part = (i - LEVELS[k][0]) / (double) (LEVELS[k + 1][0] - LEVELS[k][0]);
+            double v = (LEVELS[k][1] + part * (LEVELS[k + 1][1] - LEVELS[k][1])) / 255;
+            light[i] = v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        }
+        int[] count = new int[256];
+        for (int p : pixels) {
+            count[p]++;
+        }
+        int brightest = 0;
+        for (int all = count[0]; all < pixels.length * SCENE_BRIGHTEST && brightest < 255; all += count[brightest]) {
+            brightest++;
+        }
+        int[] gains = new int[256];
+        for (int i = 0; i < 256; i++) {
+            double gain = SCENE_GAIN * Math.pow(light[i] / Math.max(light[brightest], 1e-3), SCENE_CURVE);
+            gains[i] = (int) Math.round(255 * Math.min(1, gain / SCENE_LIMIT));
+        }
+        for (int i = 0; i < pixels.length; i++) {
+            pixels[i] = gains[pixels[i]];
+        }
+        return SCENE_LIMIT;
     }
 
     /** how the photo lies in the frame */

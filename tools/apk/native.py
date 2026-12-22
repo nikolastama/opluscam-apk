@@ -38,6 +38,8 @@ PUBLIC = NDK | PUBLIC_VENDOR
 # need the framework's own copy of libandroid_runtime/libhwui, which a second copy can't replace
 PLATFORM_ONLY = {'libandroid_runtime.so', 'libhwui.so'}
 
+ISP = 'libport_isp.so'  # not longer than the names it stands for
+
 STOCK_NAME, APP_NAME = b'com.oplus.camera', b'dev.opluscam.app'  # code_patches.NAME
 assert len(STOCK_NAME) == len(APP_NAME)
 DATA_OLD, DATA_NEW = b'/odm/etc/camera', b'/proc/self/fd/0'
@@ -224,6 +226,49 @@ def colour_long_exposure(d):
         if n != 1:
             raise ValueError(f'{n} places that choose the {what} of a long exposure')
     return d
+
+
+# functions of the engine that isp/service.cpp has instead: one asks for a system service, only to see whether
+# there is one; the other says whether that service encodes JPEG files, or the engine itself
+OWN = ('_ZN6vendor3qti8hardware6camera13offlinecamera14implementation19OfflineCameraClient'
+       '36OfflineCameraClientGetMapperInstanceEv', '_ZN7android13isHWJpegCodecEPNS_15AlgoProcessDataEi')
+
+
+def own_image_processor(d):
+    """libAlgoProcess.so asks a camera service to work on images, which Android allows only the system's
+    camera app. It gets the port's own one, with the same interface, from isp/ instead"""
+    d = needs(d, 'vendor.qti.hardware.camera.offlinecamera-V2-ndk.so', ISP)
+    for function in OWN:
+        d = imported(d, function)
+    return d
+
+
+def own_graphic_buffer(d):
+    """libsharebuffer_impl.so gets isp/graphicbuffer.cpp instead of Android's internal libui.so"""
+    return needs(needs(d, 'libdmabufheap.so', ISP), 'libui.so', 'libdl.so')
+
+
+def needs(d, old, new):
+    """`d` needs library `new`, which stands for `old`"""
+    a, b = b'\0' + old.encode() + b'\0', b'\0' + new.encode() + b'\0'
+    if d.count(a) != 1:
+        raise ValueError(f'{d.count(a)} places that name {old}')
+    return d.replace(a, b.ljust(len(a), b'\0'))
+
+
+def imported(d, function):
+    """`d` no longer uses its own `function`, but the one of a library that it needs"""
+    d = bytearray(d)
+    s = A._sections(bytes(d))
+    x = next(x for x in s if x['type'] == SHT_DYNSYM)
+    names = s[x['link']]['off']
+    for i in range(1, x['size'] // 24):
+        at = x['off'] + 24 * i
+        name, _, _, section = struct.unpack_from('<IBBH', d, at)
+        if section and A._cstr(bytes(d[names + name : names + name + 300]), 0) == function:
+            struct.pack_into('<HQQ', d, at + 6, 0, 0, 0)
+            return bytes(d)
+    raise ValueError(f'no function {function}')
 
 
 def lib_names(libs):

@@ -4,4 +4,5 @@ package com.oplus.ocs.camera.common.util;
 public class CameraRequestTag {
     public String mSingleBlurAlgoName;
     public boolean mRTBEnable;
+    public int mRequestFormat;
 }

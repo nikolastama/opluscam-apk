@@ -16,7 +16,7 @@ bootloader). It has not been tried on a custom ROM.
 
 ## Install
 
-1. Download the APK (about 800 MB) from [Releases](../../releases).
+1. Download the APK (about 1.1 GB) from [Releases](../../releases).
 2. Open it on the phone and allow the installation from this source.
 3. Open **OplusCam**, grant the permissions, and choose the gallery app that should open your photos. To
    change it later, long-press the app's icon and tap **Gallery app**.
@@ -32,14 +32,20 @@ exposure, Dual-view, Video, Pro video, slow motion and time-lapse, with the rear
 
 Android keeps some things for the system's own camera, and no app can change that:
 
-- The camera driver develops the photo, not OnePlus's raw processing. Photos in near darkness have more noise.
+- In Hi-Res, Long exposure, Master and while you hold the shutter button, the camera driver develops the photo,
+  not OnePlus's raw processing.
+- Scenes with very bright parts can have less detail there at 1x: the stock camera uses a sensor mode with two
+  exposures at once.
 - Hi-Res is enlarged from 12 megapixels (8 in front). With live photo on, it saves 12 megapixels.
 - The video of a live photo isn't stabilised.
 - Slow motion runs at 120 frames per second only, and there is no hyperlapse.
 - Rear Portrait takes its depth from one lens and blurs the background only behind people.
 - Master saves 8-bit photos, with the driver's tones.
-- No HDR data in Long exposure, with the flash set to On, and in scenes without bright parts.
+- No HDR data in Long exposure.
 - The document scanner tile and the small overview picture at high zoom are left out.
+
+Photos from raw frames were matched to the stock camera's indoors, by lamp light and window light. Sunshine was
+not compared yet.
 
 Not tested yet: custom ROMs, the first start after a completely fresh installation, and Portrait with a real
 person. Underwater mode was only opened.

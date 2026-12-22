@@ -5,28 +5,41 @@ import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.util.Log;
 import com.oplus.ocs.camera.common.surface.SurfaceKey;
+import com.oplus.ocs.camera.common.util.CameraRequestTag;
 import com.oplus.ocs.camera.metadata.parameter.CaptureRequestBuilderProxy;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * Photos without the raw-to-image service.
+ * The engine's plan for each photo, and the requests for it.
  *
- * The engine plans most photos as a burst of raw frames and lets a camera service turn the merged
- * raw frame into an image. Android gives that service to the phone's own camera app only. So this
- * class changes the plan: the camera driver develops the photo (colours, noise reduction), and the
- * engine does the steps after that (faces, filters, scaling, watermark, encoding).
- * stream_config() in build_apk.py makes the matching change to the streams of each camera mode.
+ * The engine plans most photos as a series of raw frames, which it merges (Raw.java prepares the frames). Its
+ * last step belongs to a camera service that only the phone's own camera app may use: the library in isp/
+ * does it here. MASTER, Hi-Res and Long exposure need more of that service, or raw frames that apps don't get:
+ * there the camera driver develops the photo and the engine does the steps after that. The same goes for the
+ * photos of a fast series (shutter held down): merging takes a second for each. stream_config() in
+ * build_apk.py makes the streams for both.
  */
 public final class Photo {
     private static final String[] PLANS = {"previewdecision_", "burstShot_previewdecision_"};
     private static final int RAW_SENSOR = 32;
     private static final int RAW10 = 37;
     private static final int RAW12 = 38;
+    private static final String MASTER = "master";
+    /** the engine's own way to merge raw frames */
+    private static final String MERGE = "turbo_hdr";
+    /** when it is busy it takes this one instead, which needs the camera service */
+    private static final String SERVICE_MERGE = "aps_algo_mfnr";
+    /** the plan for its own way, a series of equal frames; the list of steps is the one it had last */
+    private static final Map<String, String> MERGE_PLAN = Map.of(
+            "feature_type", "48", "bracket_mode", "25", "multiframecnt", "5",
+            "mfsr_frame_count", "0", "precollect_frame_count", "4", "zsl_frame_cnt", "4", "scene_mode", "34");
+    private static final Set<String> BY_DRIVER = Set.of(MASTER, "aiHighPixel", "longExposure");
     /** ApsConstant: noise reduction on ordinary images */
     private static final int FEATURE_YUV = 3;
-    /** one frame as it is, with Pro's own tones */
+    /** one frame as it is, with MASTER's own tones */
     private static final int FEATURE_SINGLE = 1;
     private static final String[] RAW_STEPS = {"raw", "turbo_hdr", "remosaic", "ainr", "dcg_fusion", "supernight", "mfnr", "mfll"};
     private static final CaptureRequest.Key<Integer> DRIVER_MERGE =
@@ -46,7 +59,22 @@ public final class Photo {
     /** which photos get longer frames in dim light: {longest frame in ns, sensitivity that needs no longer one} */
     private static final long[] NIGHT = {160_000_000, 1600};
     private static final long[] ORDINARY = {80_000_000, 3200};
+    /** the same for raw frames, which OnePlus's camera takes this long as well */
+    private static final long[] RAW_DARK = {110_000_000, 800};
+    private static final long[] RAW_BRIGHT = {50_000_000, 800};
+    /** the engine's number for a series with darker frames */
+    private static final String DARK_SERIES = "28";
+    /**
+     * The engine's number for a merge that keeps bright parts. In dim light it would choose others, which take
+     * the darkest frame as the pattern for the photo, unless the driver has a sensor mode that apps don't get.
+     */
+    private static final String HDR_SCENE = "4";
 
+    private static volatile String mergeSteps = "aps_algo_" + MERGE;
+    private static volatile boolean raw;
+    /** the photo that is being taken: made from raw frames, one of a fast series */
+    private static volatile boolean fromRaw;
+    private static volatile boolean fast;
     private static volatile long[] dim;
     /** the exposure time for the next photo, 0 for the driver's own */
     private static volatile long exposure;
@@ -63,13 +91,38 @@ public final class Photo {
         dim = "night".equals(mode) ? NIGHT
                 : "common".equals(mode) || "aiHighPixel".equals(mode) ? ORDINARY : null;
         for (String prefix : PLANS) {
+            String steps = plan.getOrDefault(prefix + "algolist", "");
+            if (steps.contains(MERGE)) {
+                mergeSteps = steps;
+            } else if (steps.contains(SERVICE_MERGE) && isRaw(plan.get(prefix + "request_format"))) {
+                MERGE_PLAN.forEach((key, value) -> plan.replace(prefix + key, value));
+                plan.replace(prefix + "algolist", mergeSteps);
+            }
+        }
+        raw = isRaw(plan.get(PLANS[0] + "request_format")) && !byDriver(plan, PLANS[0]);
+        if (raw) {
+            boolean darker = DARK_SERIES.equals(plan.get(PLANS[0] + "bracket_mode"));
+            boolean still = "0".equals(plan.getOrDefault(PLANS[0] + "asd_moving_object", "0"));
+            Raw.alike(!darker);
+            dim = still && darker ? RAW_DARK : RAW_BRIGHT;
+        }
+        for (String prefix : PLANS) {
             if (isRaw(plan.get(prefix + "request_format"))) {
-                develop(plan, prefix);
+                if (byDriver(plan, prefix)) {
+                    develop(plan, prefix);
+                } else {
+                    plan.replace(prefix + "turboraw_scene", HDR_SCENE);
+                }
             }
             if ("portrait".equals(plan.get(prefix + "capture_mode"))) {
                 Portrait.plan(plan, prefix);
             }
         }
+    }
+
+    private static boolean byDriver(Map<String, String> plan, String prefix) {
+        return BY_DRIVER.contains(plan.get(prefix + "capture_mode")) || prefix.equals(PLANS[1])
+                || !plan.getOrDefault(prefix + "algolist", "").contains(MERGE);
     }
 
     private static boolean isRaw(String format) {
@@ -81,7 +134,7 @@ public final class Photo {
     }
 
     private static void develop(Map<String, String> plan, String prefix) {
-        boolean pro = "master".equals(plan.get(prefix + "capture_mode"));
+        boolean pro = MASTER.equals(plan.get(prefix + "capture_mode"));
         plan.put(prefix + "request_format", String.valueOf(ImageFormat.YUV_420_888));
         plan.put(prefix + "feature_type", String.valueOf(pro ? FEATURE_SINGLE : FEATURE_YUV));
         plan.replace(prefix + "bracket_mode", "0");
@@ -105,9 +158,22 @@ public final class Photo {
                 .collect(Collectors.joining(","));
     }
 
+    /** a photo begins, whose requests come next */
+    public static void begin(CameraRequestTag photo) {
+        fromRaw = raw && isRaw(String.valueOf(photo.mRequestFormat));
+        fast = raw && !fromRaw;
+    }
+
     /** a photo request, just before it is sent */
     public static void request(CaptureRequestBuilderProxy request) {
         try {
+            if (fromRaw) {
+                Raw.request(request, exposure);
+                return;
+            }
+            if (fast) {
+                return;  // the driver takes half a second for each merged photo
+            }
             request.setParameter(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
             request.setParameter(DRIVER_MERGE, 1);
             long longer = exposure;
@@ -126,6 +192,7 @@ public final class Photo {
         long[] limit = dim;
         long longer = 0;
         try {
+            Raw.preview(frame);
             Long time = limit == null ? null : frame.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             Integer sensitivity = limit == null ? null : frame.get(CaptureResult.SENSOR_SENSITIVITY);
             float[] turn = limit == null ? null : frame.get(TURNING);
@@ -133,7 +200,7 @@ public final class Photo {
                 Float zoom = frame.get(CaptureResult.CONTROL_ZOOM_RATIO);
                 double now = Math.hypot(Math.hypot(turn[0], turn[1]), turn[2]);
                 turning = Math.max(now, turning * 0.9);
-                longer = longer(time, sensitivity, turning * Math.max(1, zoom == null ? 1 : zoom), limit);
+                longer = longer(time, raw ? (int) (Raw.light() / time) : sensitivity, turning * Math.max(1, zoom == null ? 1 : zoom), limit);
             }
         } catch (RuntimeException e) {
             Log.w(Port.TAG, "preview values", e);

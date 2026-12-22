@@ -120,7 +120,7 @@ class Smali(Tree):
         """every method that the patched code calls exists in the port's Java"""
         java = {p.stem: p.read_text('utf-8') for p in (ROOT / 'tools/apk/src' / C.PORT).glob('*.java')}
         text = (ROOT / 'tools/apk/code_patches.py').read_text('utf-8')
-        calls = set(re.findall(r'/(Photo|Streams|Portrait|Dng|Gallery|Hdr);->(\w+)\(', text))
+        calls = set(re.findall(r'/(Photo|Raw|Streams|Portrait|Dng|Gallery|Hdr);->(\w+)\(', text))
         self.assertGreater(len(calls), 12)
         for cls, m in calls:
             self.assertRegex(java[cls], rf'public static [\w\[\]]+ {m}\(')
@@ -162,12 +162,38 @@ class Camera(Tree):
         t = self.patched(
             C.photo_plan,
             SDK + 'producer/device/Camera2Impl.smali',
-            build + method('takePicture', f'{build}{build}', 'La;)V') + build,
+            build + method('takePicture', f'{build}{build}', f'L{SDK}common/util/CameraRequestTag;La;)V') + build,
         )
+        self.assertIn('.locals 9\n\n    invoke-static/range {p1 .. p1}, Ldev/opluscam/port/Photo;->begin(', t)
         self.assertEqual(t.count('invoke-static {v13}, Ldev/opluscam/port/Photo;->request('), 2)
         self.assertFalse(t.startswith('    invoke-static'))
         for name, call in ('consumer/apsAdapter/APSClient', 'plan'), ('producer/device/Camera2Impl$6', 'preview'):
             self.assertEqual((self.root / f'smali/{SDK}{name}.smali').read_text().count(f'Photo;->{call}('), 1)
+
+    def test_raw_results(self):
+        t = self.patched(
+            C.raw_results,
+            SDK + 'producer/device/Camera2Impl$CaptureCallback.smali',
+            method('onCaptureCompleted', '    return-void\n', 'La;Lb;Landroid/hardware/camera2/TotalCaptureResult;)V'),
+        )
+        self.assertIn('.locals 9\n\n    invoke-static {p3}, Ldev/opluscam/port/Raw;->result(', t)
+
+    def test_one_curve_in_two_places(self):
+        """Hdr.java takes back the curve that isp/develop.cpp applies"""
+        there = (ROOT / 'tools/apk/isp/develop.cpp').read_text('utf-8')
+        back = (ROOT / 'tools/apk/src' / C.PORT / 'Hdr.java').read_text('utf-8')
+
+        def pairs(text, start):
+            text = text[text.index(start) :]
+            return re.findall(r'\{([\d.]+)f?, *([\d.]+)f?\}', text[: text.index('};')])
+
+        curve = [(float(x), float(y)) for x, y in pairs(there, 'constexpr float CURVE')]
+        levels = [(float(x), float(y)) for y, x in pairs(back, 'int[][] LEVELS')]
+        self.assertGreater(len(curve), 10)
+        self.assertEqual(curve, sorted(curve))
+        for (x, y), (x2, y2) in zip(curve, levels, strict=True):
+            self.assertEqual(x, x2)
+            self.assertLessEqual(abs(y - y2), 0.5)
 
     def test_photo_streams_ask_first(self):
         for mode in 'HighPixelMode', 'LongExposureMode':
@@ -308,13 +334,22 @@ class Camera(Tree):
         def kinds(case, *streams):
             return [tuple(s.items())[0] for s in B.image_streams(case, [dict([s]) for s in streams])]
 
+        lenses = B.GROUPS['rear_sat']
         self.assertEqual(
-            kinds('photo', ('preview', 'rear_sat'), ('preview_in_preview', 'rear_sat'), ('capture_raw', 'rear_sat'), ('capture_meta', 'rear_sat')),
-            [('preview', 'rear_sat'), ('capture_yuv', 'rear_main'), ('capture_yuv', 'rear_wide'), ('capture_yuv', 'rear_tele')],
+            kinds('sat_photo_case', ('preview', 'rear_sat'), ('preview_in_preview', 'rear_sat'), ('raw_output', 'rear_sat'),
+                  ('capture_raw10_dol', 'rear_sat'), ('capture_meta', 'rear_sat')),
+            [('preview', 'rear_sat'), *(('raw_output', lens) for lens in lenses)],
         )
-        self.assertEqual(kinds('photo', ('capture', 'rear_main'), ('capture_raw', 'rear_main')), [('capture', 'rear_main')])
-        self.assertEqual(kinds('portrait_x', ('capture', 'rear_main'), ('capture_raw', 'rear_wide')), [('capture', 'rear_main')])
-        self.assertIn(('raw16_output', 'rear_tele'), kinds('professional', ('raw16_output', 'rear_sat')))
+        self.assertEqual(
+            kinds('portrait_x', ('raw_output', 'rear_main'), ('raw_output', 'rear_wide')), [('raw_output', 'rear_main')])
+        # where the driver develops the photos
+        self.assertEqual(
+            kinds('professional_case', ('preview', 'rear_sat'), ('raw_output', 'rear_sat')),
+            [('preview', 'rear_sat'), *(('capture_yuv', lens) for lens in lenses)],
+        )
+        self.assertEqual(
+            kinds('ai_high_pixel_case', ('raw16_output', 'rear_main'), ('capture', 'rear_main')), [('capture', 'rear_main')])
+        self.assertIn(('raw16_output', 'rear_tele'), kinds('professional_case', ('raw16_output', 'rear_sat')))
 
     def test_masters_look(self):
         d = b'LMT = 1\nODT = 1\nSAT = 1\nLMT = 1\nODT = 1\n'
@@ -355,6 +390,25 @@ class Native(unittest.TestCase):
         d = N.optional_tone_curve((entry + b'\xa0\0\0\x34') * 2)  # cbz w0, +5
         self.assertEqual(d, (entry + b'\x05\0\0\x14') * 2)  # b +5
         self.assertRaises(ValueError, N.optional_tone_curve, entry + b'\xa0\0\0\x34')
+
+    def test_library_that_stands_for_another(self):
+        self.assertEqual(N.needs(b'x\0libold-long.so\0y', 'libold-long.so', 'libnew.so'), b'x\0libnew.so\0\0\0\0\0\0y')
+        self.assertRaises(ValueError, N.needs, b'\0libother.so\0', 'libold.so', 'libnew.so')
+
+    def test_function_from_another_library(self):
+        names = b'\0_Zmine\0_Zother\0'
+        symbols = bytes(24) + b''.join(struct.pack('<IBBHQQ', at, 0x12, 0, 7, 0x1000 + at, 8) for at in (1, 8))
+        d = bytearray(b'\x7fELF\x02\x01' + bytes(0x3A) + names + symbols)
+        struct.pack_into('<Q', d, 0x28, len(d))
+        struct.pack_into('<HHH', d, 0x3A, 64, 3, 0)
+        d += bytes(64)
+        d += struct.pack('<IIQQQQIIQQ', 0, 3, 0, 0, 64, len(names), 0, 0, 1, 0)
+        d += struct.pack('<IIQQQQIIQQ', 0, 11, 0, 0, 64 + len(names), len(symbols), 1, 1, 8, 24)
+        out = N.imported(bytes(d), '_Zother')
+        first, second = (struct.unpack_from('<IBBHQQ', out, 64 + len(names) + 24 * i) for i in (1, 2))
+        self.assertEqual(first[3:], (7, 0x1001, 8))
+        self.assertEqual(second[3:], (0, 0, 0))
+        self.assertRaises(ValueError, N.imported, bytes(d), '_Zmissing')
 
     def test_changed_libraries_are_refused(self):
         self.assertRaises(ValueError, N.colour_long_exposure, bytes(64))

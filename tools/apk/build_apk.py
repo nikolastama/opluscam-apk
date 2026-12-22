@@ -43,19 +43,18 @@ ENGINE = ('libAlgoInterface.so', 'libAlgoProcess.so', 'libAPSClient-cmd-jni.so')
 NOT_CAMERA_DSP = ('lhdc_', 'nlc_', 'libktveffect', 'libtfadsp')
 # QNN's recorder for debugging; nothing names it
 DEBUG_LIBS = ('libQnnSaver.so',)
-# steps that this port never runs, with their models: the driver develops the photos (Photo.java), so there
-# are no raw frames to merge; portraits take their depth from one lens (Portrait.java)
+# steps that this port never runs, with their models: Hi-Res and Long exposure from raw frames, the merges that
+# take the darkest frame as the pattern (all in Photo.java), depth from two lenses (Portrait.java)
 UNUSED_LIBS = {
-    'libOPAlgoCamHybridRaw.so', 'libhybridraw_tuningparams.so', 'libremosaic_wrapper.so', 'libarcsoft_tfm.so',
-    'libarcsoft_turbo_raw.so', 'libarcsoft_turbo_hdr_grf.so', 'libarcsoft_turbo_hdr_raw.so',
-    'libarcsoft_turbo_hdr_raw_front.so', 'libarcsoft_turbo_fusion_raw_super_night.so',
-    'libarcsoft_turbo_fusion_raw_portrait_super_night.so', 'libarcsoft_long_exposure_capture.so',
+    'libOPAlgoCamHybridRaw.so', 'libhybridraw_tuningparams.so', 'libremosaic_wrapper.so',
+    'libarcsoft_turbo_fusion_raw_super_night.so', 'libarcsoft_turbo_fusion_raw_portrait_super_night.so',
+    'libarcsoft_long_exposure_capture.so',
     'libarcsoft_dualcam_bokeh_image.so', 'libarcsoft_dualcam_bokeh_preview.so', 'libarcsoft_dualcam_bokeh_api.so',
     'libhyperlapse.so',
 }
 UNUSED_DATA = (
-    'livephoto_coverenhancer/',  # the Gallery's, see app_blobs.txt
     'hybridraw_models/',
+    'livephoto_coverenhancer/',  # the Gallery's, see app_blobs.txt
 )
 
 
@@ -73,7 +72,7 @@ def patch_code(args, dump, sdk, work):
             *M.SDK_PATCHES, C.own_paths, C.sdk_name, C.data_paths, C.calls_to_other_apps, C.readable_log,
             C.offered_streams, C.full_size_streams, C.driver_operation, C.helper_streams, C.stream_formats,
             C.ten_bit_readers,
-            C.one_lens_portrait, C.photo_plan, C.hdr_sessions, C.raw_colours, C.photo_streams, C.no_statistics,
+            C.one_lens_portrait, C.photo_plan, C.raw_results, C.hdr_sessions, C.raw_colours, C.photo_streams, C.no_statistics,
             C.driver_flash, C.plain_time_lapse, C.high_speed_readers,
         ]),
         'app': (M.src(dump, M.APK_SRC), [
@@ -162,11 +161,38 @@ def app_libraries(dump, work):
     return sorted(libs.iterdir())
 
 
-def libraries(dump, app, engine):
+def compile_isp(sdk, dump, work, sources=HERE / 'isp'):
+    """the port's own image processor (isp/): the library's bytes
+
+    It is built against the C++ runtime of Android itself, which the engine uses: the NDK's headers fit it
+    once they have its namespace."""
+    tools = next((newest((sdk / 'ndk').iterdir()) / 'toolchains/llvm/prebuilt').iterdir())
+    headers = tools / 'sysroot/usr/include/c++/v1'
+    own = work / 'cxx'
+    own.mkdir(exist_ok=True)
+    site = (headers / '__config_site').read_text().replace('_LIBCPP_ABI_NAMESPACE __ndk1', '_LIBCPP_ABI_NAMESPACE __1')
+    (own / '__config_site').write_text(site)
+    out = work / N.ISP
+    M.run(
+        tools / f'bin/clang++{".exe" if os.name == "nt" else ""}', '--target=aarch64-linux-android35', '-std=c++20',
+        '-O3', '-fno-rtti', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared', '-fvisibility=hidden', '-s', '-nostdinc++',
+        '-isystem', own, '-isystem', headers, '-nostdlib++', f'-Wl,-soname,{N.ISP}', '-Wl,--no-undefined',
+        '-Wl,--allow-shlib-undefined', '-Wl,-z,max-page-size=16384', '-I', sources, *sorted(sources.glob('*.cpp')),
+        '-Wl,--no-as-needed', dump / 'vendor/lib64/vendor.qti.hardware.camera.offlinecamera-V2-ndk.so',
+        *(dump / f'system/system/lib64/{n}.so' for n in ('libdmabufheap', 'libutils', 'libc++')), '-Wl,--as-needed',
+        '-lbinder_ndk', '-lnativewindow', '-lEGL', '-llog',
+        '-o', out,
+    )
+    return out.read_bytes()
+
+
+def libraries(dump, app, engine, isp):
     """every native library of the APK: name -> bytes, {name in the APK: real name}, names left out"""
     app = {p.name: N.convert(p.read_bytes()) for p in app}
     engine = {p.name: N.convert(p.read_bytes()) for p in engine}
-    engine['libAlgoProcess.so'] = N.optional_tone_curve(N.one_lens_portrait(engine['libAlgoProcess.so']))
+    engine['libAlgoProcess.so'] = N.own_image_processor(
+        N.optional_tone_curve(N.one_lens_portrait(engine['libAlgoProcess.so'])))
+    engine[N.ISP] = isp
     engine['libAlgoInterface.so'] = N.colour_long_exposure(engine['libAlgoInterface.so'])
     # different libraries of one name, which on a ROM sit in different folders
     engine, users = N.rename(engine, 'libwatermark_photo.so', 'libwatermark_engin.so')
@@ -184,6 +210,7 @@ def libraries(dump, app, engine):
     while more := {n: d for n, d in N.opened_by_name(new, byname).items() if n not in libs}:
         libs.update(more)
         new = more
+    libs['libsharebuffer_impl.so'] = N.own_graphic_buffer(libs['libsharebuffer_impl.so'])
     before = set(libs)
     libs = N.without(libs, UNUSED_LIBS)
     print(f'  unused, left out: {" ".join(sorted(before - set(libs)))}')
@@ -235,46 +262,46 @@ def data_files(dump, blobs):
     return sorted(out.items())
 
 
-# streams of a camera mode that only the raw-to-image service can use, see Photo.java
-RAW_STREAMS = {'raw_output', 'raw16_output', 'raw16_debug_3a_sync', 'capture_raw', 'capture_raw10_dol', 'capture_raw_dol',
-               'capture_raw10_fullsize', 'capture_raw_mfnr'}
-IMAGE_STREAMS = {'capture', 'capture_yuv'}
 # these stand for several cameras
 GROUPS = {
     'rear_sat': ('rear_main', 'rear_wide', 'rear_tele'),
     'rear_dual_sat': ('rear_main', 'rear_wide'),
 }
+# MASTER, Hi-Res and Long exposure: here the camera driver develops the photos, see Photo.java
+DRIVER_CASES = ('professional_', 'ai_high_pixel_', 'long_exposure_')
+RAW_STREAMS = {'raw_output', 'raw16_output', 'capture_raw', 'capture_raw_mfnr'}
+IMAGE_STREAMS = {'capture', 'capture_yuv'}
+# see image_streams()
+REFUSED = {'capture_meta', 'preview_in_preview', 'capture_raw10_dol', 'capture_raw_dol', 'capture_raw10_fullsize'}
 # Portrait: these measure depth for the picture of `rear_main`, see Portrait.java
 DEPTH_CAMERAS = {'rear_wide', 'rear_ultra_wide', 'rear_wide_master'}
 
 
 def image_streams(case, streams):
-    """One mode's streams without the raw ones, but with an image stream for each camera that takes photos.
+    """One mode's streams without those that an ordinary app can't use.
 
-    `capture_meta` goes too: in this private stream the driver hands OnePlus's own app the settings
-    of each photo frame. An ordinary app gets it without time stamps, so the photo engine would wait
-    for ever. Without the stream, the camera SDK takes the settings from Android's CaptureResult."""
-    # The window with an overview at high zoom: the driver gives an ordinary app no images for it, and never
-    # finishes a photo after they were asked for.
-    streams = [stream for stream in streams if 'preview_in_preview' not in stream]
-    # the raw files (DNG) of the Pro mode
-    raw = RAW_STREAMS - {'raw16_output'} if case.startswith('professional') else RAW_STREAMS
-    pairs = [pair for stream in streams for pair in stream.items()]
-    if case.startswith('professional'):
-        # a raw stream of the whole zoom range shows the main camera only: one for each camera
-        pairs = [(kind, one) for kind, camera in pairs
-                 for one in (GROUPS.get(camera, (camera,)) if kind == 'raw16_output' else (camera,))]
+    `capture_meta`: in this private stream the driver hands OnePlus's own app the settings of each photo
+    frame. An ordinary app gets it without time stamps, so the photo engine would wait for ever. Without the
+    stream, the camera SDK takes the settings from Android's CaptureResult.
+    `preview_in_preview`: the window with an overview at high zoom. The driver gives an ordinary app no images
+    for it, and never finishes a photo after they were asked for.
+    The raw streams with two exposures or with every pixel of the sensor: for the system's camera only.
+
+    Where the driver develops the photos, each camera gets an image stream instead of raw ones."""
+    pairs = [pair for stream in streams for pair in stream.items() if stream.keys().isdisjoint(REFUSED)]
+    # a raw stream of the whole zoom range shows the main camera only: one for each camera
+    pairs = [(kind, one) for kind, camera in pairs
+             for one in (GROUPS.get(camera, (camera,)) if kind in ('raw_output', 'raw16_output') else (camera,))]
     if case.startswith('portrait_'):
         pairs = [pair for pair in pairs if pair[1] not in DEPTH_CAMERAS]
-    kept = [(kind, camera) for kind, camera in pairs if kind not in raw and kind != 'capture_meta']
-    served = {camera for kind, camera in kept if kind in IMAGE_STREAMS}
-    for kind, camera in pairs:
-        if kind in RAW_STREAMS and camera not in served:
-            for one in GROUPS.get(camera, (camera,)):
-                if one not in served:
-                    kept.append(('capture_yuv', one))
-                    served.add(one)
-    return [{kind: camera} for kind, camera in kept]
+    if case.startswith(DRIVER_CASES):
+        # the raw files (DNG) of MASTER stay
+        raw = RAW_STREAMS - {'raw16_output'} if case.startswith('professional_') else RAW_STREAMS
+        served = {camera for kind, camera in pairs if kind in IMAGE_STREAMS}
+        cameras = [one for kind, camera in pairs if kind in RAW_STREAMS for one in GROUPS.get(camera, (camera,))]
+        pairs = [pair for pair in pairs if pair[0] not in raw]
+        pairs += [('capture_yuv', camera) for camera in dict.fromkeys(cameras) if camera not in served]
+    return [{kind: camera} for kind, camera in pairs]
 
 
 def stream_config(d):
@@ -438,7 +465,8 @@ def main():
 
     print('[2/4] libraries')
     blobs = engine_files(dump, work)
-    native, names, lost = libraries(dump, app_libraries(dump, work), sorted((blobs / 'odm/lib64').glob('*.so')))
+    native, names, lost = libraries(
+        dump, app_libraries(dump, work), sorted((blobs / 'odm/lib64').glob('*.so')), compile_isp(sdk, dump, work))
     print(f'  {len(native)} libraries; left out, they need Android internals: {" ".join(lost)}')
 
     print('[3/4] data')

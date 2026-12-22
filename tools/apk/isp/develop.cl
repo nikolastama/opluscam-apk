@@ -1,0 +1,166 @@
+// The port's image processor, on the GPU.
+// Sizes: `in` width, height, row length, bits (raw only); `out` width, height, row length, 1 if Cr comes before Cb.
+// `part`: left, top, width and height of the part of the input that fills the output.
+
+/** the finished picture's brightness is sharpened by this much, less where there is only noise */
+#define SHARPEN 0.6f
+#define NOISE 6.0f    // of 1023
+
+/** Catmull-Rom: weights of the pixels before, at, after and two after a place `t` of the way between two pixels */
+inline float4 cubic(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return (float4)(-0.5f * t3 + t2 - 0.5f * t, 1.5f * t3 - 2.5f * t2 + 1, -1.5f * t3 + 2 * t2 + 0.5f * t, 0.5f * (t3 - t2));
+}
+
+/** brightness in the size of the output, 0 to 65472 like the input */
+kernel void resize(global const ushort* luma, global ushort* wide, int4 in, int4 part, int4 out) {
+    int2 p = (int2)(get_global_id(0), get_global_id(1));
+    float2 from = convert_float2(part.xy) + (convert_float2(p) + 0.5f) * convert_float2(part.zw) / convert_float2(out.xy) - 0.5f;
+    int2 base = convert_int2(floor(from));
+    float4 wx = cubic(from.x - base.x), wy = cubic(from.y - base.y);
+    int4 x = clamp((int4)(base.x - 1, base.x, base.x + 1, base.x + 2), 0, in.x - 1);
+    int4 y = clamp((int4)(base.y - 1, base.y, base.y + 1, base.y + 2), 0, in.y - 1) * in.z;
+#define ROW(o) dot(wx, (float4)(luma[(o) + x.x], luma[(o) + x.y], luma[(o) + x.z], luma[(o) + x.w]))
+    float v = dot(wy, (float4)(ROW(y.x), ROW(y.y), ROW(y.z), ROW(y.w)));
+#undef ROW
+    wide[p.y * out.x + p.x] = convert_ushort_sat_rte(v);
+}
+
+/** 10 bits -> 8 bits without steps in even areas: a fixed fine pattern decides about the rest */
+inline uchar eight_bits(float v, int2 p) {
+    float rest = 0.06711056f * p.x + 0.00583715f * p.y;
+    rest = 52.9829189f * (rest - floor(rest));
+    rest -= floor(rest);
+    return convert_uchar_sat(floor(v * (1 / 256.0f) + rest));
+}
+
+/** the colour differences for every second pixel and line of the output */
+kernel void resize_chroma(global const ushort* chroma, global ushort* tint, int4 in, int4 part, int4 out) {
+    int2 p = (int2)(get_global_id(0), get_global_id(1));
+    float2 from = (convert_float2(part.xy) + (convert_float2(p) * 2 + 1) * convert_float2(part.zw) / convert_float2(out.xy)) / 2 - 0.5f;
+    int2 a = convert_int2(floor(from));
+    float2 t = from - convert_float2(a);
+    int2 last = in.xy / 2 - 1, b = clamp(a + 1, 0, last);
+    a = clamp(a, 0, last);
+#define PAIR(x, y) convert_float2(vload2((y) * (in.z / 2) + (x), chroma))
+    float2 v = mix(mix(PAIR(a.x, a.y), PAIR(b.x, a.y), t.x), mix(PAIR(a.x, b.y), PAIR(b.x, b.y), t.x), t.y);
+#undef PAIR
+    vstore2(convert_ushort2_sat_rte(v), p.y * (out.x / 2) + p.x, tint);
+}
+
+#define TONES 256  // steps of the tone curve
+
+/** brightness and colour differences (0 to 65472) -> the same after the tone curve, which each colour passes */
+inline float3 toned(float y, float2 tint, global const float* curve) {
+    float2 c = (tint - 32768) * clamp((y - 1024) / 5120, 0.0f, 1.0f);  // what is almost black has no colour
+    float3 rgb = (float3)(y + 1.402f * c.y, y - 0.344136f * c.x - 0.714136f * c.y, y + 1.772f * c.x);
+    float3 at = clamp(rgb * (TONES / 65472.0f), 0.0f, TONES - 0.001f);
+    int3 i = convert_int3(at);
+    at -= convert_float3(i);
+    rgb = (float3)(mix(curve[i.x], curve[i.x + 1], at.x), mix(curve[i.y], curve[i.y + 1], at.y),
+                   mix(curve[i.z], curve[i.z + 1], at.z));
+    // strong colours become brighter, and paler the brighter they are
+    float high = max(max(rgb.x, rgb.y), rgb.z), low = min(min(rgb.x, rgb.y), rgb.z);
+    float strong = clamp(((high - low) / fmax(high, 0.004f) - 0.3f) * 2.5f, 0.0f, 1.0f);
+    rgb += (high - rgb) * (0.15f * strong * high);
+    rgb = min(rgb * (1 + 0.2f * strong * (1 - high)), 1.0f) * 65472;
+    float l = dot(rgb, (float3)(0.299f, 0.587f, 0.114f));
+    return (float3)(l, (rgb.z - l) / 1.772f + 32768, (rgb.x - l) / 1.402f + 32768);
+}
+
+kernel void finish_luma(global const ushort* wide, global const ushort* tint, global const float* curve,
+                        global uchar* luma, int4 out) {
+    int2 p = (int2)(get_global_id(0), get_global_id(1));
+    float c = wide[p.y * out.x + p.x], sum = 0;
+    // the difference to the neighbourhood, with the weights 1 4 6 4 1
+    const float w[5] = {1, 4, 6, 4, 1};
+    float low = 65535, high = 0;
+    for (int j = -2; j <= 2; j++) {
+        int y = clamp(p.y + j, 0, out.y - 1) * out.x;
+        for (int i = -2; i <= 2; i++) {
+            float v = wide[y + clamp(p.x + i, 0, out.x - 1)];
+            sum += w[i + 2] * w[j + 2] * v;
+            if (abs(i) < 2 && abs(j) < 2) {
+                low = fmin(low, v);
+                high = fmax(high, v);
+            }
+        }
+    }
+    float d = c - sum / 256, noise = NOISE * 64;
+    d *= d * d / (d * d + noise * noise);
+    // no bright and dark lines along edges
+    float room = 0.25f * (high - low);
+    c = clamp(c + SHARPEN * d, low - room, high + room);
+    float2 colour = convert_float2(vload2((p.y / 2) * (out.x / 2) + p.x / 2, tint));
+    luma[p.y * out.z + p.x] = eight_bits(toned(c, colour, curve).x, p);
+}
+
+kernel void finish_chroma(global const ushort* wide, global const ushort* tint, global const float* curve,
+                          global uchar* result, int4 out) {
+    int2 p = (int2)(get_global_id(0), get_global_id(1));
+    global const ushort* a = wide + 2 * p.y * out.x + 2 * p.x;
+    float y = 0.25f * ((float)a[0] + a[1] + a[out.x] + a[out.x + 1]);
+    float2 v = toned(y, convert_float2(vload2(p.y * (out.x / 2) + p.x, tint)), curve).yz;
+    v = out.w ? v.yx : v;
+    int at = p.y * out.z + 2 * p.x;
+    result[at] = eight_bits(v.x, p);
+    result[at + 1] = eight_bits(v.y, p + 7);
+}
+
+// ---- the small picture from a raw frame
+
+inline float raw_value(global const uchar* raw, int x, int y, int stride, int bits) {
+    global const uchar* row = raw + y * (size_t)stride;
+    if (bits == 10) {  // four pixels in five bytes
+        global const uchar* p = row + (x >> 2) * 5;
+        return (float)((p[x & 3] << 2) | (p[4] >> ((x & 3) << 1) & 3));
+    }
+    return (float)((global const ushort*)row)[x];
+}
+
+/** the lens's gains for red, green, green and blue at a place from 0 to 1 */
+inline float4 shading_at(global const float* map, float2 place) {
+    float2 f = clamp(place, 0.0f, 1.0f) * (float2)(16, 12);
+    int2 i = min(convert_int2(f), (int2)(15, 11));
+    f -= convert_float2(i);
+    int at = i.y * 17 + i.x;
+    return mix(mix(vload4(at, map), vload4(at + 1, map), f.x), mix(vload4(at + 17, map), vload4(at + 18, map), f.x), f.y);
+}
+
+inline float tone(global const float* curve, int points, float v) {
+    float at = clamp(v, 0.0f, 1.0f) * (points - 1);
+    int i = min((int)at, points - 2);
+    return mix(curve[2 * i + 1], curve[2 * i + 3], at - i);
+}
+
+/** four pixels of brightness and their colour. The sensor's pattern begins with red. */
+kernel void quick(global const uchar* raw, global const float* map, global const float* curve, global ushort* luma,
+                  global ushort* chroma, int4 in, int4 part, int4 out, float4 black, float4 gains, float4 red,
+                  float4 green, float4 blue, float white, int points, int shaded) {
+    int2 p = (int2)(get_global_id(0), get_global_id(1));
+    float2 scale = convert_float2(part.zw) / convert_float2(out.xy), colours = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = 2 * p + (int2)(k & 1, k >> 1);
+        // all blocks of 2x2 pixels that this one covers
+        int2 a = (part.xy + convert_int2(convert_float2(q) * scale)) / 2;
+        int2 b = max(a + 1, (part.xy + convert_int2(convert_float2(q + 1) * scale)) / 2);
+        float4 sum = 0;
+        for (int y = a.y; y < b.y; y++) {
+            for (int x = a.x; x < b.x; x++) {
+                sum += (float4)(raw_value(raw, 2 * x, 2 * y, in.z, in.w), raw_value(raw, 2 * x + 1, 2 * y, in.z, in.w),
+                                raw_value(raw, 2 * x, 2 * y + 1, in.z, in.w), raw_value(raw, 2 * x + 1, 2 * y + 1, in.z, in.w));
+            }
+        }
+        float4 v = (sum / ((b.x - a.x) * (b.y - a.y)) - black) / (white - black) * gains;
+        if (shaded) {
+            v *= shading_at(map, convert_float2(a + b) / convert_float2(in.xy));
+        }
+        float4 rgb = clamp((float4)(v.x, 0.5f * (v.y + v.z), v.w, 0), 0.0f, 1.0f);
+        float r = tone(curve, points, dot(red, rgb)), g = tone(curve, points, dot(green, rgb)), l = tone(curve, points, dot(blue, rgb));
+        float y = 0.299f * r + 0.587f * g + 0.114f * l;
+        luma[q.y * out.z + q.x] = convert_ushort_sat(y * 1023) << 6;
+        colours += 0.25f * (float2)((l - y) / 1.772f, (r - y) / 1.402f);
+    }
+    ushort2 c = convert_ushort2_sat(colours * 1023 + 512) << (ushort2)(6);
+    vstore2(out.w ? c.yx : c, p.y * (out.z / 2) + p.x, chroma);
+}
