@@ -45,11 +45,12 @@ assert len(STOCK_NAME) == len(APP_NAME)
 DATA_OLD, DATA_NEW = b'/odm/etc/camera', b'/proc/self/fd/0'
 assert len(DATA_OLD) == len(DATA_NEW)
 LIB64 = b'/odm/lib64', b'/dev/fd/1/'
+VENDOR_DATA = b'/data/vendor/camera'
 FOLDERS = {
     LIB64[0]: LIB64[1],
     b'/odm/lib/rfsa/adsp': b'/dev/fd/2/'.ljust(18, b'/'),
     # where the engine keeps compiled GPU programs; Port.java makes the folder
-    b'/data/vendor/camera': b'/proc/self/fd/0/var',
+    VENDOR_DATA: b'/proc/self/fd/0/var',
 }
 assert all(len(a) == len(b) for a, b in FOLDERS.items())
 RENAMES = {
@@ -228,24 +229,60 @@ def colour_long_exposure(d):
     return d
 
 
-# functions of the engine that isp/service.cpp has instead: one asks for a system service, only to see whether
-# there is one; the other says whether that service encodes JPEG files, or the engine itself
+# functions of the engine that isp/ has instead: one asks for a system service, only to see whether there is one;
+# one says whether that service encodes JPEG files, or the engine itself; the last (image.cpp) says whether a picture
+# has red or blue first, where the engine's own knows only ColorOS's allocator
 OWN = ('_ZN6vendor3qti8hardware6camera13offlinecamera14implementation19OfflineCameraClient'
-       '36OfflineCameraClientGetMapperInstanceEv', '_ZN7android13isHWJpegCodecEPNS_15AlgoProcessDataEi')
+       '36OfflineCameraClientGetMapperInstanceEv', '_ZN7android13isHWJpegCodecEPNS_15AlgoProcessDataEi', 'camApsBufferGetPixelFormat')
 
 
 def own_image_processor(d):
     """libAlgoProcess.so asks a camera service to work on images, which Android allows only the system's
     camera app. It gets the port's own one, with the same interface, from isp/ instead"""
     d = needs(d, 'vendor.qti.hardware.camera.offlinecamera-V2-ndk.so', ISP)
+    if lost := [f for f in OWN if f not in elf(d)[2]]:
+        raise ValueError(f'no function {lost}')
+    return own_functions(d)
+
+
+# Android's function for the planes of a buffer: with Qualcomm's own formats ColorOS tells them all, other ROMs only
+# the first. isp/image.cpp evens that out.
+LOCKS = {'AHardwareBuffer_lockPlanes': 'PHardwareBuffer_lockPlanes'}
+
+
+def own_functions(d):
+    """The functions in OWN and LOCKS come from isp/, for libraries that need ISP; nothing changes where that is
+    so already"""
+    if ISP not in elf(d)[0]:
+        raise ValueError(f"it doesn't need {ISP}")
     for function in OWN:
-        d = imported(d, function)
-    return d
+        if function in elf(d)[2]:
+            d = imported(d, function)
+    return renamed_imports(d, LOCKS)
+
+
+def renamed_imports(d, names):
+    """`d` imports the functions of the new names, from any library"""
+    s = A._sections(d)
+    x = next(x for x in s if x['type'] == SHT_DYNSYM)
+    text, versions = s[x['link']]['off'], next((v['off'] for v in s if v['type'] == SHT_VERSYM), None)
+    out = bytearray(d)
+    for i in range(1, x['size'] // 24):
+        name, _, _, section = struct.unpack_from('<IBBH', d, x['off'] + 24 * i)
+        for old, new in names.items():
+            if section == 0 and d.startswith(old.encode() + b'\0', text + name):
+                assert len(old) == len(new)
+                if d[text + name - 1]:
+                    raise ValueError(f'{old} is part of another name')
+                out[text + name : text + name + len(new)] = new.encode()
+                if versions:
+                    struct.pack_into('<H', out, versions + 2 * i, 1)
+    return bytes(out)
 
 
 def own_graphic_buffer(d):
     """libsharebuffer_impl.so gets isp/graphicbuffer.cpp instead of Android's internal libui.so"""
-    return needs(needs(d, 'libdmabufheap.so', ISP), 'libui.so', 'libdl.so')
+    return own_functions(needs(needs(d, 'libdmabufheap.so', ISP), 'libui.so', 'libdl.so'))
 
 
 def needs(d, old, new):
@@ -265,7 +302,7 @@ def imported(d, function):
     for i in range(1, x['size'] // 24):
         at = x['off'] + 24 * i
         name, _, _, section = struct.unpack_from('<IBBH', d, at)
-        if section and A._cstr(bytes(d[names + name : names + name + 300]), 0) == function:
+        if section and d.startswith(function.encode() + b'\0', names + name):
             struct.pack_into('<HQQ', d, at + 6, 0, 0, 0)
             return bytes(d)
     raise ValueError(f'no function {function}')

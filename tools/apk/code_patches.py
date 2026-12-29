@@ -13,6 +13,7 @@ STOCK = 'com.oplus.camera'
 # as long as the stock name, so that paths inside the native libraries can be changed in place
 NAME = 'dev.opluscam.app'
 LABEL = 'OplusCam'
+MIN_SDK = 36
 PORT = 'dev/opluscam/port'
 # the folders that Port.prepare() opens; they are right for every user of the phone
 DATA_DIR, LIB_DIR, DSP_DIR = '/proc/self/fd/0', '/proc/self/fd/1', '/proc/self/fd/2'
@@ -161,6 +162,15 @@ def data_paths(root):
 
     n = sum(edit_smali(root, k, lambda t, p: pat.subn(path, t)) for k in (b'"/odm', b'"/system_ext/lib64'))
     return f'{need(n, "/odm paths")} paths'
+
+
+def vendor_data(root):
+    """The camera keeps imported looks (LUT), presets and watermarks in /data/vendor, which is closed to
+    ordinary apps. Port.prepare() makes folders for them; the native code finds those by the same names."""
+    old, new = (x.decode() for x in (N.VENDOR_DATA, N.FOLDERS[N.VENDOR_DATA]))
+    pat = re.compile(rf'((?:const-string(?:/jumbo)? \w+,|\.field [^\n"]*=) "){old}(?=[_/"])')
+    n = edit_smali(root, old.encode(), lambda t, p: pat.subn(rf'\g<1>{new}', t))
+    return f'{need(n, "/data/vendor/camera")} paths'
 
 
 # ---------------------------------------------------------------- things only a system app can do
@@ -986,5 +996,9 @@ def manifest(root):
     s, n = re.subn(r'(?m)^packageInfo:\n', f'packageInfo:\n  renameManifestPackage: {NAME}\n', s)
     if n != 1:
         raise ValueError('packageInfo in apktool.yml')
+    # the engine's libraries use a function that Android 15 lacks; the OnePlus 15 began with 16
+    s, n = re.subn(r'(?m)^(  minSdkVersion: )35$', rf'\g<1>{MIN_SDK}', s)
+    if n != 1:
+        raise ValueError('minSdkVersion in apktool.yml')
     y.write_text(s, encoding='utf-8', newline='\n')
     return f'{NAME}, {len(names)} providers and permissions'

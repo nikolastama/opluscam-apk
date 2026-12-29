@@ -23,6 +23,9 @@ public final class Port {
     private static final String NAME = "dev.opluscam.app";
 
     private static File files;
+    /** why the camera's files aren't there, in the user's words, or null */
+    static volatile String failure;
+    private static final long LEAST_SPACE = 50_000_000;
 
     private Port() {}
 
@@ -46,6 +49,11 @@ public final class Port {
                 delete(odm);
                 int n = link(apk, installed);
                 Files.createDirectories(new File(odm, "etc/camera/var").toPath()); // in place of /data/vendor/camera
+                // in place of /data/vendor/camera_process: the user's looks (LUT), presets and watermarks, which
+                // outlast an update of the app, in a folder with the number of the phone's user
+                File kept = new File(files, "kept/process");
+                Files.createDirectories(new File(kept, String.valueOf(Os.getuid() / 100_000)).toPath());
+                Os.symlink(kept.getPath(), new File(odm, "etc/camera/var_process").getPath());
                 Files.write(done.toPath(), installed.getBytes(StandardCharsets.UTF_8));
                 Log.i(TAG, n + " links in " + (System.nanoTime() - t) / 1000000 + " ms");
             }
@@ -54,6 +62,9 @@ public final class Port {
             open(new File(odm, "lib/rfsa/adsp"), 2);
         } catch (Exception e) {
             Log.e(TAG, "can't prepare the camera's files", e);
+            failure = "The camera can't set up its files" + (new File(data).getUsableSpace() < LEAST_SPACE
+                    ? ": the phone's storage is full. Free some space and open the camera again."
+                    : ". Install the app again. (" + e + ")");
         }
     }
 

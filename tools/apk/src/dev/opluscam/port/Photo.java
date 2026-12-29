@@ -162,6 +162,9 @@ public final class Photo {
     public static void begin(CameraRequestTag photo) {
         fromRaw = raw && isRaw(String.valueOf(photo.mRequestFormat));
         fast = raw && !fromRaw;
+        if (photo.mCaptureBuild == null) {  // else the same photo is sent once more, with the requests from before
+            Raw.begin();
+        }
     }
 
     /** a photo request, just before it is sent */
@@ -195,7 +198,7 @@ public final class Photo {
             Raw.preview(frame);
             Long time = limit == null ? null : frame.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             Integer sensitivity = limit == null ? null : frame.get(CaptureResult.SENSOR_SENSITIVITY);
-            float[] turn = limit == null ? null : frame.get(TURNING);
+            float[] turn = limit == null ? null : Values.get(frame, TURNING);
             if (time != null && sensitivity != null && turn != null) {
                 Float zoom = frame.get(CaptureResult.CONTROL_ZOOM_RATIO);
                 double now = Math.hypot(Math.hypot(turn[0], turn[1]), turn[2]);

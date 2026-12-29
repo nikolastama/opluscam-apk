@@ -109,7 +109,7 @@ void GraphicBuffer::describe() {
 
 int GraphicBuffer::lockAsync(uint32_t usage, void** data, int fence, int* pixel, int* row) {
     int32_t p = 0, r = 0;
-    const int error = buffer == nullptr ? -1 : AHardwareBuffer_lockAndGetInfo(buffer, usage, fence, nullptr, data, &p, &r);
+    const int error = buffer == nullptr ? -1 : isp::lock(buffer, usage, fence, nullptr, data, &p, &r);
     if (pixel != nullptr) {
         *pixel = p;
     }
@@ -123,7 +123,7 @@ int GraphicBuffer::lock(uint32_t usage, void** data, int* pixel, int* row) { ret
 
 int GraphicBuffer::lockAsyncYCbCr(uint32_t usage, android_ycbcr* out, int fence) {
     AHardwareBuffer_Planes p{};
-    const int error = buffer == nullptr ? -1 : AHardwareBuffer_lockPlanes(buffer, usage, fence, nullptr, &p);
+    const int error = buffer == nullptr ? -1 : isp::lock(buffer, usage, fence, nullptr, &p);
     if (error == 0) {
         *out = {p.planes[0].data, p.planes[1].data, p.planes[2].data, p.planes[0].rowStride, p.planes[1].rowStride, p.planes[1].pixelStride, {}};
     }

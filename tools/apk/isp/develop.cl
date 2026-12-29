@@ -2,9 +2,9 @@
 // Sizes: `in` width, height, row length, bits (raw only); `out` width, height, row length, 1 if Cr comes before Cb.
 // `part`: left, top, width and height of the part of the input that fills the output.
 
-/** the finished picture's brightness is sharpened by this much, less where there is only noise */
-#define SHARPEN 0.6f
-#define NOISE 6.0f    // of 1023
+#define NOISE 3.0f    // of 1023: differences like this are not made stronger
+#define EVEN 2.0f     // of 1023: a neighbourhood that varies by this much or less is smoothed
+#define COARSE 8      // so many pixels of the picture in each direction are one of the coarse one
 
 /** Catmull-Rom: weights of the pixels before, at, after and two after a place `t` of the way between two pixels */
 inline float4 cubic(float t) {
@@ -52,13 +52,18 @@ kernel void resize_chroma(global const ushort* chroma, global ushort* tint, int4
 
 /** brightness and colour differences (0 to 65472) -> the same after the tone curve, which each colour passes */
 inline float3 toned(float y, float2 tint, global const float* curve) {
-    float2 c = (tint - 32768) * clamp((y - 1024) / 5120, 0.0f, 1.0f);  // what is almost black has no colour
+    float2 c = (tint - 32768) * clamp((y - 512) / 2560, 0.0f, 1.0f);  // what is almost black has no colour
     float3 rgb = (float3)(y + 1.402f * c.y, y - 0.344136f * c.x - 0.714136f * c.y, y + 1.772f * c.x);
-    float3 at = clamp(rgb * (TONES / 65472.0f), 0.0f, TONES - 0.001f);
+    float3 before = clamp(rgb, 0.0f, 65472.0f), at = clamp(rgb * (TONES / 65472.0f), 0.0f, TONES - 0.001f);
     int3 i = convert_int3(at);
     at -= convert_float3(i);
     rgb = (float3)(mix(curve[i.x], curve[i.x + 1], at.x), mix(curve[i.y], curve[i.y + 1], at.y),
                    mix(curve[i.z], curve[i.z + 1], at.z));
+    // The curve moves the middle one of the three colours too far from the lowest: red becomes orange. Mostly it
+    // keeps its place between the other two instead.
+    float least = min(min(before.x, before.y), before.z), most = max(max(before.x, before.y), before.z);
+    float bottom = min(min(rgb.x, rgb.y), rgb.z), top = max(max(rgb.x, rgb.y), rgb.z);
+    rgb = mix(rgb, bottom + (before - least) * ((top - bottom) / fmax(most - least, 1.0f)), 0.6f);
     // strong colours become brighter, and paler the brighter they are
     float high = max(max(rgb.x, rgb.y), rgb.z), low = min(min(rgb.x, rgb.y), rgb.z);
     float strong = clamp(((high - low) / fmax(high, 0.004f) - 0.3f) * 2.5f, 0.0f, 1.0f);
@@ -68,10 +73,40 @@ inline float3 toned(float y, float2 tint, global const float* curve) {
     return (float3)(l, (rgb.z - l) / 1.772f + 32768, (rgb.x - l) / 1.402f + 32768);
 }
 
-kernel void finish_luma(global const ushort* wide, global const ushort* tint, global const float* curve,
-                        global uchar* luma, int4 out) {
+/** the brightness in blocks: what is around a place */
+kernel void around(global const ushort* wide, global ushort* coarse, int4 out) {
+    int2 p = (int2)(get_global_id(0), get_global_id(1)), size = out.xy / COARSE;
+    uint sum = 0;
+    for (int y = 0; y < COARSE; y++) {
+        for (int x = 0; x < COARSE; x++) {
+            sum += wide[(p.y * COARSE + y) * out.x + p.x * COARSE + x];
+        }
+    }
+    coarse[p.y * size.x + p.x] = sum / (COARSE * COARSE);
+}
+
+/** the coarse picture at a place of the fine one, smoothly (a quadratic spline) */
+inline float smooth_at(global const ushort* coarse, int2 p, int4 out) {
+    int2 size = out.xy / COARSE;
+    float2 at = (convert_float2(p) + 0.5f) / COARSE - 0.5f;
+    int2 i = convert_int2(floor(at + 0.5f));
+    float2 t = at - convert_float2(i);
+    float2 a = 0.5f * (0.5f - t) * (0.5f - t), b = 0.75f - t * t, c = 0.5f * (0.5f + t) * (0.5f + t);
+    float v = 0;
+    for (int j = -1; j <= 1; j++) {
+        int row = clamp(i.y + j, 0, size.y - 1) * size.x;
+        float3 line = (float3)(coarse[row + clamp(i.x - 1, 0, size.x - 1)], coarse[row + clamp(i.x, 0, size.x - 1)],
+                               coarse[row + clamp(i.x + 1, 0, size.x - 1)]);
+        v += (j < 0 ? a.y : j > 0 ? c.y : b.y) * dot(line, (float3)(a.x, b.x, c.x));
+    }
+    return v;
+}
+
+/** `detail`: how much stronger the finest differences become, and the ones to the surroundings */
+kernel void finish_luma(global const ushort* wide, global const ushort* coarse, global const ushort* tint,
+                        global const float* curve, global uchar* luma, int4 out, float2 detail) {
     int2 p = (int2)(get_global_id(0), get_global_id(1));
-    float c = wide[p.y * out.x + p.x], sum = 0;
+    float c = wide[p.y * out.x + p.x], sum = 0, squares = 0;
     // the difference to the neighbourhood, with the weights 1 4 6 4 1
     const float w[5] = {1, 4, 6, 4, 1};
     float low = 65535, high = 0;
@@ -79,18 +114,27 @@ kernel void finish_luma(global const ushort* wide, global const ushort* tint, gl
         int y = clamp(p.y + j, 0, out.y - 1) * out.x;
         for (int i = -2; i <= 2; i++) {
             float v = wide[y + clamp(p.x + i, 0, out.x - 1)];
-            sum += w[i + 2] * w[j + 2] * v;
+            sum += w[i + 2] * w[j + 2] * (v - c);
+            squares += w[i + 2] * w[j + 2] * (v - c) * (v - c);
             if (abs(i) < 2 && abs(j) < 2) {
                 low = fmin(low, v);
                 high = fmax(high, v);
             }
         }
     }
-    float d = c - sum / 256, noise = NOISE * 64;
+    // noise goes where nothing else is, and edges stay (a guided filter)
+    float mean = sum / 256, spread = fmax(squares / 256 - mean * mean, 0.0f);
+    float keep = spread / (spread + EVEN * EVEN * 4096);
+    float d = -mean * keep, noise = NOISE * 64;
+    c += mean * (1 - keep);
     d *= d * d / (d * d + noise * noise);
     // no bright and dark lines along edges
-    float room = 0.25f * (high - low);
-    c = clamp(c + SHARPEN * d, low - room, high + room);
+    float room = 0.1f * (high - low);
+    float wider = c - smooth_at(coarse, p, out);
+    c = clamp(c + detail.x * d, low - room, high + room);
+    // strong edges stay as they are: no glow around them. Up to 5 of 255 levels at the hardest ones.
+    wider *= wider * wider / (wider * wider + noise * noise) * exp(-fabs(wider) / 3000);
+    c = clamp(c + detail.y * wider, 0.0f, 65472.0f);
     float2 colour = convert_float2(vload2((p.y / 2) * (out.x / 2) + p.x / 2, tint));
     luma[p.y * out.z + p.x] = eight_bits(toned(c, colour, curve).x, p);
 }
@@ -103,8 +147,8 @@ kernel void finish_chroma(global const ushort* wide, global const ushort* tint, 
     float2 v = toned(y, convert_float2(vload2(p.y * (out.x / 2) + p.x, tint)), curve).yz;
     v = out.w ? v.yx : v;
     int at = p.y * out.z + 2 * p.x;
-    result[at] = eight_bits(v.x, p);
-    result[at + 1] = eight_bits(v.y, p + 7);
+    result[at] = convert_uchar_sat_rte(v.x / 256);
+    result[at + 1] = convert_uchar_sat_rte(v.y / 256);
 }
 
 // ---- the small picture from a raw frame

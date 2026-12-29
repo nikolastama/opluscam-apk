@@ -10,6 +10,10 @@ namespace isp {
 /** the public object for a native_handle_t, or nullptr; `handle` stays the caller's */
 AHardwareBuffer* open(const void* handle, int width, int height, int format);
 const void* native(const AHardwareBuffer* buffer);
+/** AHardwareBuffer_lockPlanes() with the same answers on every ROM, and AHardwareBuffer_lockAndGetInfo() for all formats */
+int lock(AHardwareBuffer* buffer, uint64_t usage, int fence, const ARect* part, AHardwareBuffer_Planes* planes);
+int lock(AHardwareBuffer* buffer, uint64_t usage, int fence, const ARect* part, void** data, int32_t* pixel, int32_t* row);
+int allocated(const void* handle, bool* coloros);
 
 /** a buffer that the CPU reads or writes until the object goes */
 class Image {

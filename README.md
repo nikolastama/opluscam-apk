@@ -5,13 +5,13 @@
 OnePlus's camera app, its SDK, its processing engine and the engine's models, packed into a single app
 called `dev.opluscam.app`. It installs next to the stock camera and needs no other OnePlus package.
 
-**Status: experimental.** It works on a OnePlus 15 with the stock firmware (ColorOS, Android 17, locked
-bootloader). It has not been tried on a custom ROM.
+**Status: experimental.** v0.2-beta works on a OnePlus 15 with the stock firmware (ColorOS, Android 17, locked
+bootloader). On LineageOS its pictures are blue: v0.3-beta fixes that, but has not run on a phone yet. [What was tested, and how](docs/STATUS.md).
 
 ## Requirements
 
 - OnePlus 15 (`infiniti`)
-- Android 15 or newer (tested on 17)
+- Android 16 or newer (tested on 17)
 - a ROM with OnePlus's own camera driver: OxygenOS, ColorOS, or a custom ROM that uses their camera blobs
 
 ## Install
@@ -20,6 +20,9 @@ bootloader). It has not been tried on a custom ROM.
 2. Open it on the phone and allow the installation from this source.
 3. Open **OplusCam**, grant the permissions, and choose the gallery app that should open your photos. To
    change it later, long-press the app's icon and tap **Gallery app**.
+
+If the ROM doesn't have OnePlus's camera driver, the app says so instead of starting. For a bug report, long-press
+the icon and tap **Report**: it lists what the driver offers and what went wrong, without photos or personal data.
 
 Updates install over the old version only if they are signed with the same key.
 
@@ -38,7 +41,7 @@ Android keeps some things for the system's own camera, and no app can change tha
   exposures at once.
 - Hi-Res is enlarged from 12 megapixels (8 in front). With live photo on, it saves 12 megapixels.
 - The video of a live photo isn't stabilised.
-- Slow motion runs at 120 frames per second only, and there is no hyperlapse.
+- Slow motion runs at 120 frames per second only, not in 720p, and there is no hyperlapse.
 - Rear Portrait takes its depth from one lens and blurs the background only behind people.
 - Master saves 8-bit photos, with the driver's tones.
 - No HDR data in Long exposure.
@@ -47,12 +50,13 @@ Android keeps some things for the system's own camera, and no app can change tha
 Photos from raw frames were matched to the stock camera's indoors, by lamp light and window light. Sunshine was
 not compared yet.
 
-Not tested yet: custom ROMs, the first start after a completely fresh installation, and Portrait with a real
+Not tested yet: custom ROMs with the present version, the first start after a completely fresh installation, and Portrait with a real
 person. Underwater mode was only opened.
 
 ## Build
 
-The scripts build the APK from OnePlus's firmware, which you need to supply. See [How it works and how to build it](docs/APK.md).
+The scripts build the APK from OnePlus's firmware, which you need to supply. To change only this project's own
+code, an earlier APK is enough. See [How it works and how to build it](docs/APK.md).
 
 The shared tools (`tools/*.py`) come from [oplus-camera-los](https://github.com/nikolastama/oplus-camera-los),
 the root module for LineageOS.

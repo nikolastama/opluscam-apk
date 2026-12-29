@@ -2,7 +2,6 @@ package dev.opluscam.port;
 
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
-import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
@@ -10,10 +9,13 @@ import android.hardware.camera2.params.ColorSpaceTransform;
 import android.util.Log;
 import android.view.Surface;
 import com.oplus.ocs.camera.metadata.parameter.CaptureRequestBuilderProxy;
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.Collection;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
 import java.util.NavigableSet;
 import java.util.concurrent.ConcurrentSkipListSet;
 
@@ -59,10 +61,18 @@ public final class Raw {
     /** how the driver exposes and brightens the preview; light: time times sensitivity, before the gain */
     private record Exposure(double light, long time, float gain, byte[] tones, boolean atLimit) {}
 
+    /** a series, as it was planned: the preview when it began, null if the driver does it all */
+    private record Series(Exposure exposure, boolean alike) {}
+
+    private static final Series BY_DRIVER = new Series(null, false);
+
     private static volatile Exposure preview;
-    private static volatile Exposure series;  // the preview when the running series began
+    private static volatile Series series = BY_DRIVER;  // the last one that began
     private static volatile boolean alike;
     private static volatile boolean running;
+    /** which series the last requests belong to: another one may begin before the results of one are there */
+    private static final Deque<Map.Entry<CaptureRequest, Series>> SENT = new ArrayDeque<>();
+    private static final int SENT_KEPT = 64;
     private static long sent;
     /** the times of the last raw frames, by the clock of the camera: photos may be saved long after they were taken */
     private static final NavigableSet<Long> FRAMES = new ConcurrentSkipListSet<>();
@@ -81,23 +91,52 @@ public final class Raw {
         Long time = frame.get(CaptureResult.SENSOR_EXPOSURE_TIME);
         Integer sensitivity = frame.get(CaptureResult.SENSOR_SENSITIVITY);
         Integer boost = frame.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
-        Float gain = frame.get(GAIN);
+        Float gain = Values.get(frame, GAIN);
         if (time != null && sensitivity != null) {
             double light = (double) time * sensitivity * (boost == null ? 100 : boost) / 100;
             // a photo can get brighter than a preview whose sensitivity has reached its limit
             boolean atLimit = boost != null && boost > 110;
-            preview = new Exposure(light, time, gain == null ? 1 : gain, frame.get(TONES), atLimit);
+            preview = new Exposure(light, time, gain == null ? 1 : gain, Values.get(frame, TONES), atLimit);
         }
     }
 
     /** a normal frame's light */
     static double light() {
         Exposure e = preview;
-        return e == null ? 0 : light(e);
+        return e == null ? 0 : light(e, alike);
     }
 
-    private static double light(Exposure e) {
+    private static double light(Exposure e, boolean alike) {
         return alike ? e.light : e.light * e.gain;
+    }
+
+    /** a photo begins: its frames are a series of their own, however soon they follow the last one's */
+    static void begin() {
+        running = false;
+    }
+
+    /** the frames of a photo, just before they are sent */
+    static void sent(List<CaptureRequest> photo) {
+        Series s = series;
+        synchronized (SENT) {
+            for (CaptureRequest request : photo) {
+                SENT.addLast(Map.entry(request, s));
+            }
+            while (SENT.size() > SENT_KEPT) {
+                SENT.removeFirst();
+            }
+        }
+    }
+
+    private static Series seriesOf(CaptureRequest request) {
+        synchronized (SENT) {
+            for (Map.Entry<CaptureRequest, Series> one : SENT) {
+                if (one.getKey() == request) {
+                    return one.getValue();
+                }
+            }
+        }
+        return series;
     }
 
     /** one frame of a series, just before it is sent; `longer`: its exposure time in ns, 0 for the usual */
@@ -110,20 +149,21 @@ public final class Raw {
         running = Integer.valueOf(CaptureRequest.CONTROL_AE_MODE_ON).equals(mode)
                 || more && Integer.valueOf(CaptureRequest.CONTROL_AE_MODE_OFF).equals(mode);
         if (!running) {
-            series = null;  // with flash the driver does it all
+            series = BY_DRIVER;  // with flash
             return;
         }
         if (!more) {
-            series = preview;
+            series = new Series(preview, alike);
         }
         sent = now;
-        Exposure e = series;
+        Exposure e = series.exposure;
+        boolean alike = series.alike;
         int darker = step == null ? 0 : step;
         boolean byHand = e != null && (darker < 0 || !e.atLimit && (alike || longer > 0));
         request.setParameter(CaptureRequest.CONTROL_AE_MODE,
                 byHand ? CaptureRequest.CONTROL_AE_MODE_OFF : CaptureRequest.CONTROL_AE_MODE_ON);
         if (byHand) {
-            long[] exposure = exposure(light(e) * Math.pow(2, darker / STEPS), Math.max(longer, e.time), e.time);
+            long[] exposure = exposure(light(e, alike) * Math.pow(2, darker / STEPS), Math.max(longer, e.time), e.time);
             request.setParameter(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure[0]);
             request.setParameter(CaptureRequest.SENSOR_SENSITIVITY, (int) exposure[1]);
         }
@@ -158,9 +198,10 @@ public final class Raw {
                 FRAMES.pollFirst();
             }
             byte[] crop = crop(result);
-            complete(result, step, crop);
+            Series series = seriesOf(result.getRequest());
+            complete(result, step, crop, series);
             for (CaptureResult lens : result.getPhysicalCameraTotalResults().values()) {
-                complete(lens, step, crop);
+                complete(lens, step, crop, series);
             }
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(Port.TAG, "raw frame without its exposure", e);
@@ -179,7 +220,7 @@ public final class Raw {
     }
 
     private static byte[] crop(TotalCaptureResult result) {
-        Float ratio = result.get(ZOOM);
+        Float ratio = Values.get(result, ZOOM);
         // the driver's own part of the sensor, for the preview, always from the middle: so this gives the whole
         Rect part = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_SENSOR_CROP_REGION);
         return ratio == null || ratio < NO_ZOOM || part == null ? null
@@ -219,25 +260,24 @@ public final class Raw {
         return new ColorSpaceTransform(fractions);
     }
 
-    private static void complete(CameraMetadata values, int step, byte[] crop) throws ReflectiveOperationException {
-        Object data = CaptureResult.class.getMethod("getNativeMetadata").invoke(values);
-        Method set = data.getClass().getMethod("set", CaptureResult.Key.class, Object.class);
-        set.invoke(data, CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION, step);
-        set.invoke(data, TYPE, 1);
+    private static void complete(CaptureResult frame, int step, byte[] crop, Series series) throws ReflectiveOperationException {
+        Object data = Values.of(frame);
+        Values.set(data, CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION, step);
+        Values.set(data, TYPE, 1);
         if (crop != null) {
-            set.invoke(data, CROP, crop);
+            Values.set(data, CROP, crop);
         }
-        if (NEUTRAL.equals(((CaptureResult) values).get(CaptureResult.COLOR_CORRECTION_TRANSFORM))) {
-            ColorSpaceTransform colours = colours(((CaptureResult) values).get(COLOURS));
+        if (NEUTRAL.equals(frame.get(CaptureResult.COLOR_CORRECTION_TRANSFORM))) {
+            ColorSpaceTransform colours = colours(Values.get(frame, COLOURS));
             if (colours != null) {
-                set.invoke(data, CaptureResult.COLOR_CORRECTION_TRANSFORM, colours);
+                Values.set(data, CaptureResult.COLOR_CORRECTION_TRANSFORM, colours);
             }
         }
-        Exposure e = series;
-        if (alike && e != null && !e.atLimit) {
-            set.invoke(data, GAIN, e.gain);
+        Exposure e = series.exposure;
+        if (series.alike && e != null && !e.atLimit) {
+            Values.set(data, GAIN, e.gain);
             if (e.tones != null) {
-                set.invoke(data, TONES, e.tones);
+                Values.set(data, TONES, e.tones);
             }
         }
     }

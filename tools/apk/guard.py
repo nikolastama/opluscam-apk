@@ -15,11 +15,10 @@ import code_patches as C
 REFUSED, MISSING = 'Ljava/lang/SecurityException;', 'Ljava/lang/LinkageError;'
 CATCHES = {
     REFUSED: {f'Ljava/lang/{x};' for x in ('SecurityException', 'RuntimeException', 'Exception', 'Throwable')},
-    MISSING: {
-        f'Ljava/lang/{x};'
-        for x in ('LinkageError', 'Error', 'Throwable', 'NoSuchMethodError', 'NoClassDefFoundError')
-    },
+    MISSING: {f'Ljava/lang/{x};' for x in ('LinkageError', 'Error', 'Throwable')},
 }
+# a method, or its whole class, isn't there: only both together stand for MISSING
+PARTLY = {f'Ljava/lang/{x};' for x in ('NoSuchMethodError', 'NoClassDefFoundError')}
 # present everywhere, or the plumbing of calls that are guarded themselves
 NOT_ANDROID = ('java/', 'sun/misc/', C.PORT, 'android/os/HwParcel', 'android/os/HwBlob', 'android/os/HidlSupport')
 METHOD = re.compile(r'\n\.method [\s\S]*?\n\.end method')
@@ -92,6 +91,35 @@ class Api:
         return (REFUSED,) if (cls.replace('/', '.').replace('$', '.'), name) in self.permission else ()
 
 
+def widen(root):
+    """Where the camera has an answer for a method that is missing, it gets it for a missing class too, and the
+    other way round: ColorOS always has the class, other ROMs have neither. To run before guard()."""
+
+    def method(m):
+        t = m[0]
+        spans = [(c, t.index(f'\n    {a}\n'), t.index(f'\n    {b}\n'), a, b) for c, a, b in TRY.findall(t)]
+        n = 0
+        for c, start, end, a, b in spans:
+            others = [x for x in spans if x[1] < end and start < x[2] and x[0] in PARTLY | {MISSING}]
+            if c in PARTLY and len(others) == 1:
+                t = t.replace(f'\n    .catch {c} {{{a} .. {b}}} ', f'\n    .catch {MISSING} {{{a} .. {b}}} ')
+                n += 1
+        return t, n
+
+    def edit(t, p):
+        total = 0
+
+        def sub(m):
+            nonlocal total
+            new, n = method(m)
+            total += n
+            return new
+
+        return METHOD.sub(sub, t), total
+
+    return f'{C.need(sum(C.edit_smali(root, c.encode(), edit) for c in sorted(PARTLY)), "answers for missing methods")} answers'
+
+
 def guard(root, api, ours):
     """`ours`: names of the classes that aren't part of Android"""
     known = {}
@@ -114,7 +142,7 @@ def guard(root, api, ours):
                 spans = [(c, t.index(f'\n    {a}\n'), t.index(f'\n    {b}\n')) for c, a, b in TRY.findall(t)]
             at = m.start()
             caught = {c for c, a, b in spans if a <= at < b}
-            todo = [e for e in known[key] if not caught & CATCHES[e]]
+            todo = [e for e in known[key] if not caught & CATCHES[e] and not (e == MISSING and PARTLY <= caught)]
             if not todo:
                 return m[0]
             n += 1

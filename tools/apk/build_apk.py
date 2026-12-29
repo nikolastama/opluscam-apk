@@ -4,6 +4,9 @@
     python3 tools/apk/build_apk.py --dump <dump root> --out out/apk --apktool apktool.jar \
         --sdk <android sdk> --keystore test.jks --ks-alias test
 
+With `--base <earlier APK>` instead of --dump and --apktool, only the port's own parts (src/ and isp/) are
+built anew and the rest comes from that APK: no firmware needed, but changes to the other steps have no effect.
+
 The keystore password is read from OPLUS_CAMERA_KS_PASS. How the APK works and what it can't do is in
 docs/APK.md. Steps:
 
@@ -20,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import zipfile
 import zlib
@@ -76,7 +80,7 @@ def patch_code(args, dump, sdk, work):
             C.driver_flash, C.plain_time_lapse, C.high_speed_readers,
         ]),
         'app': (M.src(dump, M.APK_SRC), [
-            *app, *port, C.refused_calls, C.hdr_photos, C.any_gallery, C.no_embedded_gallery, C.plain_live_photo,
+            *app, *port, C.vendor_data, C.refused_calls, C.hdr_photos, C.any_gallery, C.no_embedded_gallery, C.plain_live_photo,
             C.live_photo_ends_at_the_tap, C.live_photo_preview, C.work_files, C.no_statistics, C.no_scanner_app,
             C.slow_motion_rates, C.driver_flash, C.plain_time_lapse, C.calls_to_other_apps, C.readable_log, C.manifest,
         ]),
@@ -97,6 +101,7 @@ def patch_code(args, dump, sdk, work):
         # the bundled framework classes count as Android: they pass its errors on
         api, ours = G.Api(platform(sdk)), G.class_names(work / 'sdk', work / 'app')
         for name in ('sdk', 'app'):
+            print(f'  {name}: missing classes:', G.widen(work / name))
             print(f'  {name}: guard:', G.guard(work / name, api, ours))
         list(ex.map(assemble, parts))
 
@@ -161,6 +166,13 @@ def app_libraries(dump, work):
     return sorted(libs.iterdir())
 
 
+# what isp/ is linked with: the camera service's interface and Android's own libraries
+ISP_NEEDS = (
+    'vendor/lib64/vendor.qti.hardware.camera.offlinecamera-V2-ndk.so',
+    *(f'system/system/lib64/{n}.so' for n in ('libdmabufheap', 'libutils', 'libc++')),
+)
+
+
 def compile_isp(sdk, dump, work, sources=HERE / 'isp'):
     """the port's own image processor (isp/): the library's bytes
 
@@ -178,8 +190,7 @@ def compile_isp(sdk, dump, work, sources=HERE / 'isp'):
         '-O3', '-fno-rtti', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared', '-fvisibility=hidden', '-s', '-nostdinc++',
         '-isystem', own, '-isystem', headers, '-nostdlib++', f'-Wl,-soname,{N.ISP}', '-Wl,--no-undefined',
         '-Wl,--allow-shlib-undefined', '-Wl,-z,max-page-size=16384', '-I', sources, *sorted(sources.glob('*.cpp')),
-        '-Wl,--no-as-needed', dump / 'vendor/lib64/vendor.qti.hardware.camera.offlinecamera-V2-ndk.so',
-        *(dump / f'system/system/lib64/{n}.so' for n in ('libdmabufheap', 'libutils', 'libc++')), '-Wl,--as-needed',
+        '-Wl,--no-as-needed', *(dump / n for n in ISP_NEEDS), '-Wl,--as-needed',
         '-lbinder_ndk', '-lnativewindow', '-lEGL', '-llog',
         '-o', out,
     )
@@ -376,6 +387,18 @@ def deflate(item):
     return name, zipfile.ZIP_DEFLATED, zlib.crc32(data), len(data), z
 
 
+def append(z, i, data):
+    """a file that is compressed already"""
+    z.fp.seek(z.start_dir)
+    i.header_offset = z.fp.tell()
+    z.fp.write(i.FileHeader(False))
+    z.fp.write(data)
+    z.start_dir = z.fp.tell()
+    z.filelist.append(i)
+    z.NameToInfo[i.filename] = i
+    z._didModify = True
+
+
 def add_entries(z, items):
     """append files to an open zip, compressing on several cores (zipfile itself uses one)"""
     have = set(z.namelist())
@@ -386,14 +409,7 @@ def add_entries(z, items):
             i = zipfile.ZipInfo(name, DATE)
             i.compress_type, i.CRC, i.file_size, i.compress_size = method, crc, size, len(data)
             i.external_attr = 0o644 << 16
-            z.fp.seek(z.start_dir)
-            i.header_offset = z.fp.tell()
-            z.fp.write(i.FileHeader(False))
-            z.fp.write(data)
-            z.start_dir = z.fp.tell()
-            z.filelist.append(i)
-            z.NameToInfo[name] = i
-            z._didModify = True
+            append(z, i, data)
 
 
 def dex_files(work, port_dex):
@@ -424,6 +440,48 @@ def assemble(work, port_dex, files, links):
     return apk
 
 
+def copy_entry(src, i, dst):
+    """one file from a zip to another, without unpacking it"""
+    src.fp.seek(i.header_offset + 26)
+    src.fp.seek(sum(struct.unpack('<HH', src.fp.read(4))), os.SEEK_CUR)
+    data = src.fp.read(i.compress_size)
+    new = zipfile.ZipInfo(i.filename, DATE)
+    new.compress_type, new.CRC, new.file_size, new.compress_size = i.compress_type, i.CRC, i.file_size, len(data)
+    new.external_attr = i.external_attr
+    append(dst, new, data)
+
+
+def port_dex_name(z):
+    """the APK's file with the port's own classes: the last one, see dex_files()"""
+    last = max((n for n in z.namelist() if re.fullmatch(r'classes\d*\.dex', n)), key=lambda n: int(re.sub(r'\D', '', n) or 1))
+    if f'L{C.PORT}/PortFactory;'.encode() not in z.read(last):
+        raise ValueError(f"{last} doesn't have the port's classes: not an APK of this project")
+    return last
+
+
+def rebuild(sdk, base, work):
+    """an earlier APK with the port's own code built anew"""
+    port_dex = compile_port(sdk, work)
+    apk = work / 'unsigned.apk'
+    with zipfile.ZipFile(base) as src, zipfile.ZipFile(apk, 'w') as dst:
+        # the app's own code still has the stock camera's folder: src/ and that code don't fit together
+        old = N.VENDOR_DATA + b'_process/'
+        if any(old in src.read(n) for n in src.namelist() if re.fullmatch(r'classes\d*\.dex', n)):
+            raise ValueError(f'{base} is from before vendor_data() in code_patches.py: build it from the firmware once')
+        # the same libraries as from the firmware, under the names that Android unpacks
+        names = dict(reversed(x.split('\t')) for x in src.read('assets/port_files').decode().splitlines())
+        for n in ISP_NEEDS:
+            (work / n).parent.mkdir(parents=True, exist_ok=True)
+            (work / n).write_bytes(src.read(LIB + names[f'odm/lib64/{Path(n).name}']))
+        new = {port_dex_name(src): port_dex, LIB + N.ISP: compile_isp(sdk, work, work)}
+        new |= {n: N.own_functions(src.read(n)) for n in (LIB + 'libAlgoProcess.so', LIB + 'libsharebuffer_impl.so')}
+        for i in src.infolist():
+            if i.filename not in new:
+                copy_entry(src, i, dst)
+        add_entries(dst, new.items())
+    return apk
+
+
 def sign(args, sdk, apk, final):
     tools = newest((sdk / 'build-tools').iterdir())
     aligned = apk.with_name('aligned.apk')
@@ -434,22 +492,38 @@ def sign(args, sdk, apk, final):
         '--ks-pass', 'env:OPLUS_CAMERA_KS_PASS', '--v1-signing-enabled', 'false',
         '--v4-signing-enabled', 'false', '--out', final, aligned,
     )
-    M.run(*signer, 'verify', '--min-sdk-version', '35', final)
+    M.run(*signer, 'verify', '--min-sdk-version', str(C.MIN_SDK), final)
     aligned.unlink()
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    for a in ('dump', 'out', 'apktool', 'sdk', 'keystore'):
+    for a in ('out', 'sdk', 'keystore'):
         ap.add_argument('--' + a, type=Path, required=True)
+    for a in ('dump', 'apktool'):
+        ap.add_argument('--' + a, type=Path)
+    ap.add_argument('--base', type=Path, help="an earlier APK: build only the port's own parts anew, without firmware")
     ap.add_argument('--ks-alias', required=True)
     ap.add_argument('--keep-code', action='store_true', help='reuse the patched app and SDK of the last run')
     ap.add_argument('--no-apk', action='store_true', help='stop before the APK is put together')
     args = ap.parse_args()
     if not args.no_apk and not os.environ.get('OPLUS_CAMERA_KS_PASS'):
         ap.error('set the keystore password in OPLUS_CAMERA_KS_PASS')
-    dump, out, sdk = args.dump.resolve(), args.out.resolve(), args.sdk.resolve()
-    args.apktool, args.keystore = args.apktool.resolve(), args.keystore.resolve()
+    out, sdk, args.keystore = args.out.resolve(), args.sdk.resolve(), args.keystore.resolve()
+    final = out / 'OplusCam-experimental.apk'
+    if args.base:
+        # a folder of its own: work/ may hold the only copy of the patched app
+        work = out / 'rebuild'
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        apk = rebuild(sdk, args.base.resolve(), work)
+        if not args.no_apk:
+            sign(args, sdk, apk, final)
+            print(f'done: {final} ({final.stat().st_size >> 20} MB)')
+        return
+    if not args.dump or not args.apktool:
+        ap.error('--dump and --apktool, or --base')
+    dump, args.apktool = args.dump.resolve(), args.apktool.resolve()
     work = out / 'work'
     if args.keep_code and not all((work / c).is_file() for c in CODE.values()):
         ap.error('--keep-code: no finished code from an earlier run')
@@ -476,7 +550,6 @@ def main():
         return
 
     print('[4/4] APK')
-    final = out / 'OplusCam-experimental.apk'
     sign(args, sdk, assemble(work, port_dex, files, links), final)
     print(f'done: {final} ({final.stat().st_size >> 20} MB)')
 

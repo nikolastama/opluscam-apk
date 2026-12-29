@@ -37,6 +37,7 @@ import java.util.List;
 public final class Gallery implements Application.ActivityLifecycleCallbacks {
     private static final String CAMERA = "com.oplus.camera.Camera";
     private static final String CHOOSE = "dev.opluscam.app.CHOOSE_GALLERY";
+    private static final String REPORT = "dev.opluscam.app.REPORT";
     private static final String CHOICE = "gallery";
     private static final String REVIEW = "com.android.camera.action.REVIEW";
 
@@ -53,6 +54,7 @@ public final class Gallery implements Application.ActivityLifecycleCallbacks {
 
     /** called when the app starts */
     public static void start(Application app) {
+        Check.start(app);
         app.registerActivityLifecycleCallbacks(new Gallery());
     }
 
@@ -163,6 +165,11 @@ public final class Gallery implements Application.ActivityLifecycleCallbacks {
         if (!a.getClass().getName().equals(CAMERA)) {
             return;
         }
+        if (REPORT.equals(a.getIntent().getAction())) {
+            a.getIntent().setAction(Intent.ACTION_MAIN);
+            Report.share(a);
+            return;
+        }
         boolean wanted = CHOOSE.equals(a.getIntent().getAction());
         if (wanted) {
             a.getIntent().setAction(Intent.ACTION_MAIN);
@@ -187,24 +194,29 @@ public final class Gallery implements Application.ActivityLifecycleCallbacks {
             return;
         }
         asked = true;
-        shortcut(a);
+        shortcuts(a);
         if (wanted || choice(a) == null) {
             choose(a, () -> {});
         }
     }
 
-    /** "Gallery app" in the menu of the camera's icon */
-    private static void shortcut(Activity a) {
+    /** "Report" and "Gallery app" in the menu of the camera's icon */
+    private static void shortcuts(Activity a) {
+        shortcut(a, "report", "Report", REPORT);
+        if (apps(a).size() > 1) {
+            shortcut(a, CHOICE, "Gallery app", CHOOSE);
+        }
+    }
+
+    private static void shortcut(Activity a, String id, String label, String action) {
         try {
-            if (apps(a).size() > 1) {
-                a.getSystemService(ShortcutManager.class).pushDynamicShortcut(new ShortcutInfo.Builder(a, CHOICE)
-                        .setShortLabel("Gallery app")
-                        .setIcon(Icon.createWithResource(a, a.getApplicationInfo().icon))
-                        .setIntent(new Intent(CHOOSE).setClassName(a, CAMERA))
-                        .build());
-            }
+            a.getSystemService(ShortcutManager.class).pushDynamicShortcut(new ShortcutInfo.Builder(a, id)
+                    .setShortLabel(label)
+                    .setIcon(Icon.createWithResource(a, a.getApplicationInfo().icon))
+                    .setIntent(new Intent(action).setClassName(a, CAMERA))
+                    .build());
         } catch (RuntimeException e) {
-            Log.w(Port.TAG, "no menu entry for the gallery app", e);
+            Log.w(Port.TAG, "no menu entry " + label, e);
         }
     }
 

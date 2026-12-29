@@ -86,6 +86,14 @@ class Smali(Tree):
             ['/proc/self/fd/1;/proc/self/fd/2', '/proc/self/fd/0/x'],
         )
 
+    def test_vendor_data_has_the_same_names_in_java_and_native_code(self):
+        p = self.smali('a.smali', 'const-string v0, "/data/vendor/camera_process/0/a.json"\nconst-string v1, "/data/vendor/camera"\n'
+                       'const-string v2, "/data/vendor/cameras"\n.field static h:Ljava/lang/String; = "/data/vendor/camera_process/0/"\n')
+        C.vendor_data(self.root)
+        self.assertEqual(
+            re.findall('"(.*)"', p.read_text()), ['/proc/self/fd/0/var_process/0/a.json', '/proc/self/fd/0/var', '/data/vendor/cameras', '/proc/self/fd/0/var_process/0/'])
+        self.assertIn('"etc/camera/var_process"', (ROOT / 'tools/apk/src' / C.PORT / 'Port.java').read_text('utf-8'))
+
     def test_refused_settings_writes(self):
         r = 'Landroid/content/ContentResolver;Ljava/lang/String;'
         p = self.smali(
@@ -194,6 +202,16 @@ class Camera(Tree):
         for (x, y), (x2, y2) in zip(curve, levels, strict=True):
             self.assertEqual(x, x2)
             self.assertLessEqual(abs(y - y2), 0.5)
+
+    def test_kernels_get_what_they_take(self):
+        """the number of arguments of each GPU program, and the size of a block, in both places"""
+        cpp, cl = ((ROOT / f'tools/apk/isp/develop.{x}').read_text('utf-8') for x in ('cpp', 'cl'))
+        runs = re.findall(r'gpu\.run\("(\w+)"[^{]*\{([^}]*)\}', cpp)
+        self.assertGreater(len(runs), 5)
+        for name, args in runs:
+            takes = re.search(rf'kernel void {name}\(([^)]*)\)', cl)[1]
+            self.assertEqual(args.count(','), takes.count(','), name)
+        self.assertEqual(re.search(r'COARSE = (\d+);', cpp)[1], re.search(r'#define COARSE (\d+)', cl)[1])
 
     def test_photo_streams_ask_first(self):
         for mode in 'HighPixelMode', 'LongExposureMode':
@@ -409,6 +427,15 @@ class Native(unittest.TestCase):
         self.assertEqual(first[3:], (7, 0x1001, 8))
         self.assertEqual(second[3:], (0, 0, 0))
         self.assertRaises(ValueError, N.imported, bytes(d), '_Zmissing')
+        # and a function under another name
+        other = N.renamed_imports(out, {'_Zmine': '_Zours', '_Zother': '_Zotter'})
+        self.assertIn(b'\0_Zmine\0', other, 'its own function keeps its name')
+        self.assertNotIn(b'_Zother', other)
+
+    def test_isp_has_the_functions_that_the_engine_gets(self):
+        code = ''.join(p.read_text('utf-8') for p in (ROOT / 'tools/apk/isp').glob('*.cpp'))
+        for f in (*N.LOCKS.values(), 'camApsBufferGetPixelFormat'):
+            self.assertRegex(code, rf'visibility\("default"\)\)\) int {f}\(')
 
     def test_changed_libraries_are_refused(self):
         self.assertRaises(ValueError, N.colour_long_exposure, bytes(64))
@@ -470,6 +497,19 @@ class Guard(Tree):
                 '    .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :catch_0\n\n    move-result v0\n.end method\n',
             )
             G.guard(self.root, self.Api(), set())
+
+    def test_missing_class_as_well_as_missing_method(self):
+        call = '    invoke-static {}, Landroid/x/Y;->hidden()V\n'
+        one = f'    :try_start_0\n{call}    :try_end_0\n    .catch Ljava/lang/NoSuchMethodError; {{:try_start_0 .. :try_end_0}} :catch_0\n'
+        both = one.replace('_0', '_1') + '    .catch Ljava/lang/NoClassDefFoundError; {:try_start_1 .. :try_end_1} :catch_2\n'
+        # the camera's catch for one of them alone doesn't count
+        self.assertIn(G.MISSING, self.guard(one))
+        self.assertNotIn(G.MISSING, self.guard(both))
+        p = self.smali('a.smali', f'.class LA;\n\n.method a()V\n{one}{both}.end method\n')
+        G.widen(self.root)
+        t = p.read_text()
+        self.assertIn(f'.catch {G.MISSING} {{:try_start_0 .. :try_end_0}} :catch_0', t)
+        self.assertEqual((t.count(G.MISSING), t.count('NoSuchMethodError')), (1, 1))
 
     def test_own_and_public_calls_stay(self):
         body = '    invoke-static {}, Lours/B;->hidden()V\n\n    invoke-static {}, Landroid/x/Y;->plain()V\n'

@@ -54,7 +54,7 @@ class Worker {
         std::lock_guard l(lock);
         int32_t number = -1;
         for (const auto& request : requests) {
-            if (config == nullptr) {
+            if (config == nullptr || closed) {
                 break;
             }
             jobs.push_back({config, request, request});

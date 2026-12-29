@@ -152,9 +152,15 @@ bool Gpu::build(const char* source, size_t length, const std::string& cache) {
     std::vector<unsigned char> binary(size);
     unsigned char* data = binary.data();
     if (size > 0 && cl.clGetProgramInfo(program, PROGRAM_BINARIES, sizeof(data), &data, nullptr) == 0) {
-        std::ofstream out(cache, std::ios::binary);
+        // complete or not at all, even if the app is stopped now
+        const std::string part = cache + ".new";
+        std::ofstream out(part, std::ios::binary);
         out.write(reinterpret_cast<const char*>(&key), sizeof(key));
         out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+        out.close();
+        if (out) {
+            rename(part.c_str(), cache.c_str());
+        }
     }
     return true;
 }

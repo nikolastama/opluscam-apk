@@ -7,8 +7,8 @@ Android's installer unpacks everything, and the camera asks for its permissions 
 start it also asks which gallery app should open when you tap the picture of the last photo. "Gallery app"
 in the menu of the camera's icon (long press) asks again.
 
-**Status: works on a OnePlus 15 with the stock firmware (ColorOS, Android 17, locked bootloader).** It
-has not been tried on a custom ROM. The log lines to look for carry the tag `OplusCamPort`.
+**Status: works on a OnePlus 15 with the stock firmware (ColorOS, Android 17, locked bootloader).** On
+LineageOS its pictures were blue; the fix has not run on a phone yet. [STATUS.md](STATUS.md) says what was tested. The log lines to look for carry the tag `OplusCamPort`.
 
 This is not a clean-room camera: the app, the engine and the models are OnePlus's files. The scripts
 here are this project's; the APK is not, so it stays out of the repository.
@@ -19,6 +19,9 @@ An app can bring its own code, libraries and models, but not a camera driver. Th
 the camera service and the security policy are the ROM's, and Android doesn't let an app replace them.
 So the ROM needs OnePlus's own driver for this phone, as OxygenOS, ColorOS and the LineageOS builds
 with ColorOS blobs have. Nothing else of the stock camera is used.
+
+Without that driver nothing works, so `Check.java` looks for values that only OnePlus's driver has. If there are
+none, the camera's screens are replaced by a notice. `Report.java` writes down what the driver offers.
 
 The driver treats an ordinary app differently from OnePlus's own, and no app can change that. This is
 what follows from it, and what the port does about it:
@@ -58,6 +61,10 @@ OnePlus's HEIF converter and writer need Android's internals; the Java HEIF path
 | vendor library loading (`android_load_sphal_library`) | `dlopen` |
 | work files in hidden folders of the shared Pictures | in the app's own folder (`Port.workFolder()`) |
 | hidden framework methods, allowed by a system file | allowed at start (`HiddenApi.java`) |
+| ColorOS's own framework classes | bundled; for the few that aren't, `guard.py` gives every call an answer. `widen()` in it sends a missing class to the camera's own code for a missing method |
+| imported looks (LUT), presets and watermarks in `/data/vendor/camera_process` | `files/kept/process`, which stays when the app is updated (`vendor_data()`) |
+| the memory of pictures, as ColorOS's allocator describes it: the engine read the order of red and blue from its private record | asked in a way that also knows LineageOS's allocator (snapalloc), and otherwise measured (`camApsBufferGetPixelFormat()` in `isp/image.cpp`) |
+| values of a frame that the driver always has | each is asked for by itself, so that a driver without one of them loses only that (`Values.java`) |
 
 ### From raw frames to a photo
 
@@ -67,7 +74,8 @@ OnePlus's HEIF converter and writer need Android's internals; the Java HEIF path
 2. OnePlus's engine merges the frames into a 10-bit picture (`libarcsoft_turbo_hdr_raw.so` and others).
 3. The engine hands that picture to the camera service for the last step. `native.py` changes the engine's
    library so that it asks `libport_isp.so` instead, which is built from `isp/`. It never talks to the real
-   service. The step takes about 0.1 s: crop and zoom, tones, sharpness, 8 bits without banding.
+   service. The step takes about 0.1 s: crop and zoom, noise, tones, sharpness and
+   local contrast (values for the main lens in `MAIN`), 8 bits without banding.
 4. The engine does the rest: faces, filters, depth, watermark, JPEG.
 
 The tones (`TARGET` and `CURVE` in `isp/develop.cpp`) were measured, from photos of the same scenes with both
@@ -97,5 +105,18 @@ python3 tools/apk/build_apk.py --dump <dump root> --out out/apk --apktool apktoo
     --sdk <android sdk> --keystore <keystore> --ks-alias <alias>
 ```
 
+**Without firmware:** `--base <earlier APK>` in place of `--dump` and `--apktool` builds only `src/` and `isp/`
+anew and takes everything else from that APK. It takes seconds. With unchanged sources, every file in the result
+is identical to the one from the full build. Changes to the other scripts need the full build, and so does an APK from
+v0.2-beta or before.
+
+```
+python3 tools/apk/build_apk.py --base OplusCam-experimental.apk --out out/apk --sdk <android sdk> \
+    --keystore <keystore> --ks-alias <alias>
+```
+
 `--no-apk` runs every check without putting the APK together; `--keep-code` reuses the patched app and
 SDK of the last run. Tests: `python3 -m unittest discover -s tests`.
+
+On a phone, `tools/apk/device_test.py` takes a photo or video in every mode and checks the files, and
+`tools/apk/compare_photos.py` compares photos with the stock camera's.

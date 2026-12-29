@@ -50,6 +50,8 @@ final class HiddenApi {
     private static long artMethod;
     private static long methodSize;
 
+    static boolean unlocked;
+
     private HiddenApi() {}
 
     static boolean unlock() {
@@ -70,6 +72,7 @@ final class HiddenApi {
             Class<?> vm = Class.forName("dalvik.system.VMRuntime");
             Object runtime = call(vm, null, "getRuntime");
             call(vm, runtime, "setHiddenApiExemptions", (Object) new String[] {"L"});
+            unlocked = true;
             return true;
         } catch (Throwable t) {
             Log.w(Port.TAG, "hidden API: not unlocked", t);

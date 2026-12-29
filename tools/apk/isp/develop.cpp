@@ -7,6 +7,7 @@
 #include <cmath>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "gpu.h"
@@ -58,6 +59,28 @@ constexpr float DIM = 800, BRIGHT = 100;  // sensitivities
 constexpr float CURVE[][2] = {{0, 0},      {8, 11},     {16, 21},    {24, 30},    {34, 42.5f}, {46, 61},
                               {58, 82.5f}, {72, 104.5f}, {88, 126},  {104, 149},  {122, 168},  {142, 183},
                               {165, 197},  {190, 210},  {215, 224},  {238, 240},  {255, 255}};
+
+/** the same for the main lens, whose photos have brighter middle tones */
+constexpr float MAIN_CURVE[][2] = {{0, 0}, {8, 11.5f}, {16, 22}, {24, 31}, {34, 43.5f}, {46, 61},
+                                   {58, 85}, {72, 112.5f}, {88, 137.5f}, {104, 162}, {122, 176.5f},
+                                   {142, 187.5f}, {165, 200.5f}, {190, 213.5f}, {215, 227}, {238, 242}, {255, 255}};
+
+/**
+ * What differs between the lenses. Measured like the tones, and each value was tried on scenes that it was not
+ * taken from. For the ultrawide and the tele there were too few scenes to say more than that these values fit.
+ */
+struct Look {
+    std::span<const float[2]> curve;
+    float reach;                  // a photo that needs brightening gets this power of it: dark scenes stay darker
+    std::array<float, 2> detail;  // how much stronger the finest differences become, and those to the surroundings
+};
+constexpr Look MAIN = {MAIN_CURVE, 0.75f, {0.6f, 0.7f}};
+constexpr Look OTHER = {CURVE, 1, {0.6f, 0}};
+
+const Look& look(const Values& values) {
+    const auto lens = values.get<float>(LENS_FOCAL_LENGTH);  // mm: 2.3 ultrawide, 3.2 front, 5.6 main, 12.2 tele
+    return !lens.empty() && lens[0] > 4 && lens[0] < 9 ? MAIN : OTHER;
+}
 
 float light(float level) { return level <= 0.04045f ? level / 12.92f : std::pow((level + 0.055f) / 1.055f, 2.4f); }
 float level(float light) { return light <= 0.0031308f ? light * 12.92f : 1.055f * std::pow(light, 1 / 2.4f) - 0.055f; }
@@ -111,27 +134,32 @@ float gain(const std::array<float, 256>& levels, float target, float sensitivity
     return low;
 }
 
-Curve tones(float gain) {
+Curve tones(float gain, const Look& look) {
     Curve curve{};
+    if (gain > 1) {
+        gain = std::pow(gain, look.reach);
+    }
     size_t k = 0;
     for (size_t i = 0; i < curve.size(); i++) {
         const float at = 255 * level(lifted(light(static_cast<float>(i) / 256), gain));
-        while (k + 2 < std::size(CURVE) && at > CURVE[k + 1][0]) {
+        while (k + 2 < look.curve.size() && at > look.curve[k + 1][0]) {
             k++;
         }
-        const auto [x0, y0] = CURVE[k];
-        const auto [x1, y1] = CURVE[k + 1];
+        const auto [x0, y0] = look.curve[k];
+        const auto [x1, y1] = look.curve[k + 1];
         curve[i] = std::clamp((y0 + (y1 - y0) * (at - x0) / (x1 - x0)) / 255, 0.0f, 1.0f);
     }
     return curve;
 }
+
+constexpr int COARSE = 8;  // as in develop.cl
 
 size_t chroma_size(const Image& i) { return static_cast<size_t>(i.stride) * i.height / 2; }
 
 /** finish() without the GPU: the nearest pixels, and the tone curve for the brightness only */
 void finish_plainly(const Values& values, const Image& in, const Image& out) {
     const Int4 part = crop(values, in);
-    const Curve curve = tones(gain(levels(in, part, {}), TARGET, DIM));
+    const Curve curve = tones(gain(levels(in, part, {}), TARGET, DIM), look(values));
     for (int y = 0; y < out.height; y++) {
         const int row = part[1] + static_cast<int>(static_cast<int64_t>(y) * part[3] / out.height);
         auto from = reinterpret_cast<const uint16_t*>(in.data + static_cast<size_t>(row) * in.stride);
@@ -149,6 +177,9 @@ void finish_plainly(const Values& values, const Image& in, const Image& out) {
 
 /** a finished 10-bit picture -> the 8-bit one for the file */
 bool finish(Gpu& gpu, const Values& values, const Image& in, const Image& out) {
+    if (out.width < COARSE || out.height < COARSE) {
+        return false;
+    }
     const size_t luma = static_cast<size_t>(in.stride) * in.height, result = static_cast<size_t>(out.stride) * out.height;
     const size_t pixels = static_cast<size_t>(out.width) * out.height;
     const Int4 part = crop(values, in), size = {in.width, in.height, in.stride / 2, 0};
@@ -157,18 +188,20 @@ bool finish(Gpu& gpu, const Values& values, const Image& in, const Image& out) {
     const float brighter = gain(levels(in, part, values.get<int32_t>(CONTROL_AE_REGIONS)),
                                 !time.empty() && time[0] > LONG ? LONG_TARGET : TARGET,
                                 sensitivity.empty() ? DIM : static_cast<float>(sensitivity[0]));
-    const Curve curve = tones(brighter);
+    const Look& lens = look(values);
+    const Curve curve = tones(brighter, lens);
     LOG("brightened by %.2f, sensitivity %d", brighter, sensitivity.empty() ? 0 : sensitivity[0]);
     Gpu::Buffer y(gpu, luma), c(gpu, chroma_size(in)), wide(gpu, sizeof(uint16_t) * pixels);
     Gpu::Buffer tint(gpu, sizeof(uint16_t) * pixels / 2), tone(gpu, sizeof(curve));
-    Gpu::Buffer out_y(gpu, result), out_c(gpu, chroma_size(out));
+    Gpu::Buffer out_y(gpu, result), out_c(gpu, chroma_size(out)), coarse(gpu, sizeof(uint16_t) * pixels / (COARSE * COARSE));
     const Int4 target = {out.width, out.height, out.stride, out.cr_first ? 1 : 0};
     gpu.write(y, in.data, luma);
     gpu.write(c, in.chroma, chroma_size(in));
     gpu.write(tone, curve.data(), sizeof(curve));
     gpu.run("resize", out.width, out.height, {y, wide, size, part, target});
     gpu.run("resize_chroma", out.width / 2, out.height / 2, {c, tint, size, part, target});
-    gpu.run("finish_luma", out.width, out.height, {wide, tint, tone, out_y, target});
+    gpu.run("around", out.width / COARSE, out.height / COARSE, {wide, coarse, target});
+    gpu.run("finish_luma", out.width, out.height, {wide, coarse, tint, tone, out_y, target, lens.detail});
     gpu.run("finish_chroma", out.width / 2, out.height / 2, {wide, tint, tone, out_c, target});
     gpu.read(out_y, out.data, result);
     gpu.read(out_c, out.chroma, chroma_size(out));
@@ -277,8 +310,8 @@ bool develop(const std::string& client, const OfflineSessionConfigureInfo& confi
                    (out->format == P010 || out->format == YUV_420_888)) {
             done = preview(gpu, Values(values), *in, *out);
         }
-        LOG("%s: %dx%d of format %x -> %dx%d of format %x, %s, %lld ms", client.c_str(), in->width, in->height, in->format,
-            out->width, out->height, out->format, done ? "done" : "FAILED",
+        LOG("%s: %dx%d of format %x -> %dx%d of format %x, %s first, %s, %lld ms", client.c_str(), in->width, in->height, in->format,
+            out->width, out->height, out->format, out->cr_first ? "red" : "blue", done ? "done" : "FAILED",
             static_cast<long long>((std::chrono::steady_clock::now() - start) / std::chrono::milliseconds(1)));
     }
     return done;

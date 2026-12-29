@@ -53,7 +53,7 @@ public final class Hdr {
     private static final int LARGE_PHOTO = 7_500_000;
     /** OnePlus's number for the sessions of MASTER: there the driver hangs after a photo with an HLG image */
     private static final int MASTER_SESSION = 0x8009;
-    private static final int FRAMES_KEPT = 3;
+    private static final int FRAMES_KEPT = 8;
     /** nanoseconds between a photo and its frame */
     private static final long SAME_MOMENT = 700_000_000;
 
@@ -232,6 +232,7 @@ public final class Hdr {
      */
     public static int captureBurst(CameraCaptureSession session, List<CaptureRequest> photos,
             CameraCaptureSession.CaptureCallback callback, Handler handler) throws CameraAccessException {
+        Raw.sent(photos);
         try {
             CaptureRequest photo = photos.get(0);
             Surface target = null;
@@ -374,8 +375,10 @@ public final class Hdr {
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(data, 0, data.length, options);
-            // to about the size of the frame: 1024 for a photo of 4096, 820 for one of 6560
-            options.inSampleSize = Math.max(1, Integer.highestOneBit(Math.max(options.outWidth, options.outHeight) / 550));
+            // To about the size of the frame: 1024 for a photo of 4096, 820 for one of 6560. Without a frame twice
+            // that: the stock camera's maps have half as many rows and columns as the photo.
+            int least = frame == null ? 1100 : 550;
+            options.inSampleSize = Math.max(1, Integer.highestOneBit(Math.max(options.outWidth, options.outHeight) / least));
             options.inJustDecodeBounds = false;
             Bitmap photo = BitmapFactory.decodeByteArray(data, 0, data.length, options);
             int width = photo.getWidth();
