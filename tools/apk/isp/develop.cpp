@@ -73,13 +73,16 @@ struct Look {
     std::span<const float[2]> curve;
     float reach;                  // a photo that needs brightening gets this power of it: dark scenes stay darker
     std::array<float, 2> detail;  // how much stronger the finest differences become, and those to the surroundings
+    float enlarged;               // the first of these for a photo that is enlarged
 };
-constexpr Look MAIN = {MAIN_CURVE, 0.75f, {0.6f, 0.7f}};
-constexpr Look OTHER = {CURVE, 1, {0.6f, 0}};
+constexpr Look MAIN = {MAIN_CURVE, 0.75f, {1.2f, 0.7f}, 0.6f};
+constexpr Look FRONT = {CURVE, 1, {1, 0}, 1};
+constexpr Look OTHER = {CURVE, 1, {0.6f, 0}, 0.6f};
 
 const Look& look(const Values& values) {
     const auto lens = values.get<float>(LENS_FOCAL_LENGTH);  // mm: 2.3 ultrawide, 3.2 front, 5.6 main, 12.2 tele
-    return !lens.empty() && lens[0] > 4 && lens[0] < 9 ? MAIN : OTHER;
+    const float mm = lens.empty() ? 0 : lens[0];
+    return mm > 4 && mm < 9 ? MAIN : mm > 2.8f && mm <= 4 ? FRONT : OTHER;
 }
 
 float light(float level) { return level <= 0.04045f ? level / 12.92f : std::pow((level + 0.055f) / 1.055f, 2.4f); }
@@ -195,13 +198,16 @@ bool finish(Gpu& gpu, const Values& values, const Image& in, const Image& out) {
     Gpu::Buffer tint(gpu, sizeof(uint16_t) * pixels / 2), tone(gpu, sizeof(curve));
     Gpu::Buffer out_y(gpu, result), out_c(gpu, chroma_size(out)), coarse(gpu, sizeof(uint16_t) * pixels / (COARSE * COARSE));
     const Int4 target = {out.width, out.height, out.stride, out.cr_first ? 1 : 0};
+    // at zoom, and with the front camera, whose photos are enlarged as well. More than 2 is no better.
+    const int apart = std::clamp(static_cast<int>(std::lround(static_cast<float>(out.width) / static_cast<float>(part[2]))), 1, 2);
+    const std::array<float, 2> detail = {apart > 1 ? lens.enlarged : lens.detail[0], lens.detail[1]};
     gpu.write(y, in.data, luma);
     gpu.write(c, in.chroma, chroma_size(in));
     gpu.write(tone, curve.data(), sizeof(curve));
     gpu.run("resize", out.width, out.height, {y, wide, size, part, target});
     gpu.run("resize_chroma", out.width / 2, out.height / 2, {c, tint, size, part, target});
     gpu.run("around", out.width / COARSE, out.height / COARSE, {wide, coarse, target});
-    gpu.run("finish_luma", out.width, out.height, {wide, coarse, tint, tone, out_y, target, lens.detail});
+    gpu.run("finish_luma", out.width, out.height, {wide, coarse, tint, tone, out_y, target, detail, apart});
     gpu.run("finish_chroma", out.width / 2, out.height / 2, {wide, tint, tone, out_c, target});
     gpu.read(out_y, out.data, result);
     gpu.read(out_c, out.chroma, chroma_size(out));

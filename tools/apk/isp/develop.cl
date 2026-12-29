@@ -4,6 +4,7 @@
 
 #define NOISE 3.0f    // of 1023: differences like this are not made stronger
 #define EVEN 2.0f     // of 1023: a neighbourhood that varies by this much or less is smoothed
+#define EVEN_COLOUR 1.0f  // the same for colour differences
 #define COARSE 8      // so many pixels of the picture in each direction are one of the coarse one
 
 /** Catmull-Rom: weights of the pixels before, at, after and two after a place `t` of the way between two pixels */
@@ -102,18 +103,22 @@ inline float smooth_at(global const ushort* coarse, int2 p, int4 out) {
     return v;
 }
 
-/** `detail`: how much stronger the finest differences become, and the ones to the surroundings */
+/**
+ * `detail`: how much stronger the finest differences become, and the ones to the surroundings.
+ * `apart`: so many pixels of the output make one of the input, where a photo is enlarged. The finest differences
+ * are that far apart then: closer ones are only what the enlarging put between them.
+ */
 kernel void finish_luma(global const ushort* wide, global const ushort* coarse, global const ushort* tint,
-                        global const float* curve, global uchar* luma, int4 out, float2 detail) {
+                        global const float* curve, global uchar* luma, int4 out, float2 detail, int apart) {
     int2 p = (int2)(get_global_id(0), get_global_id(1));
     float c = wide[p.y * out.x + p.x], sum = 0, squares = 0;
     // the difference to the neighbourhood, with the weights 1 4 6 4 1
     const float w[5] = {1, 4, 6, 4, 1};
     float low = 65535, high = 0;
     for (int j = -2; j <= 2; j++) {
-        int y = clamp(p.y + j, 0, out.y - 1) * out.x;
+        int y = clamp(p.y + j * apart, 0, out.y - 1) * out.x;
         for (int i = -2; i <= 2; i++) {
-            float v = wide[y + clamp(p.x + i, 0, out.x - 1)];
+            float v = wide[y + clamp(p.x + i * apart, 0, out.x - 1)];
             sum += w[i + 2] * w[j + 2] * (v - c);
             squares += w[i + 2] * w[j + 2] * (v - c) * (v - c);
             if (abs(i) < 2 && abs(j) < 2) {
@@ -128,8 +133,8 @@ kernel void finish_luma(global const ushort* wide, global const ushort* coarse, 
     float d = -mean * keep, noise = NOISE * 64;
     c += mean * (1 - keep);
     d *= d * d / (d * d + noise * noise);
-    // no bright and dark lines along edges
-    float room = 0.1f * (high - low);
+    // No bright and dark lines along edges. Enlarging makes some already, so there is less room then.
+    float room = (apart > 1 ? 0.02f : 0.05f) * (high - low);
     float wider = c - smooth_at(coarse, p, out);
     c = clamp(c + detail.x * d, low - room, high + room);
     // strong edges stay as they are: no glow around them. Up to 5 of 255 levels at the hardest ones.
@@ -139,12 +144,29 @@ kernel void finish_luma(global const ushort* wide, global const ushort* coarse, 
     luma[p.y * out.z + p.x] = eight_bits(toned(c, colour, curve).x, p);
 }
 
+/** the colour of a place without noise: the mean of its neighbourhood, as far as that is even (a guided filter) */
+inline float2 even_colour(global const ushort* tint, int2 p, int4 out) {
+    int2 size = out.xy / 2;
+    float2 c = convert_float2(vload2(p.y * size.x + p.x, tint)), sum = 0, squares = 0;
+    const float w[3] = {1, 2, 1};
+    for (int j = -1; j <= 1; j++) {
+        int row = clamp(p.y + j, 0, size.y - 1) * size.x;
+        for (int i = -1; i <= 1; i++) {
+            float2 v = convert_float2(vload2(row + clamp(p.x + i, 0, size.x - 1), tint)) - c;
+            sum += w[i + 1] * w[j + 1] * v;
+            squares += w[i + 1] * w[j + 1] * v * v;
+        }
+    }
+    float2 mean = sum / 16, spread = fmax(squares / 16 - mean * mean, 0.0f);
+    return c + mean * (1 - spread / (spread + EVEN_COLOUR * EVEN_COLOUR * 4096));
+}
+
 kernel void finish_chroma(global const ushort* wide, global const ushort* tint, global const float* curve,
                           global uchar* result, int4 out) {
     int2 p = (int2)(get_global_id(0), get_global_id(1));
     global const ushort* a = wide + 2 * p.y * out.x + 2 * p.x;
     float y = 0.25f * ((float)a[0] + a[1] + a[out.x] + a[out.x + 1]);
-    float2 v = toned(y, convert_float2(vload2(p.y * (out.x / 2) + p.x, tint)), curve).yz;
+    float2 v = toned(y, even_colour(tint, p, out), curve).yz;
     v = out.w ? v.yx : v;
     int at = p.y * out.z + 2 * p.x;
     result[at] = convert_uchar_sat_rte(v.x / 256);

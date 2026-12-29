@@ -53,15 +53,9 @@ public final class Photo {
     /** how fast the phone turns, in radians per second */
     private static final CaptureResult.Key<float[]> TURNING =
             new CaptureResult.Key<>("com.oplus.gyro.data", float[].class);
-    /** how far the phone may turn during a frame at 1x: the lens stabiliser takes care of about that much */
-    private static final double TURN = 0.008;
+    /** what decides how long the frames of a photo may be in dim light */
+    private record Kind(boolean raw, boolean night, boolean alike, boolean moving) {}
 
-    /** which photos get longer frames in dim light: {longest frame in ns, sensitivity that needs no longer one} */
-    private static final long[] NIGHT = {160_000_000, 1600};
-    private static final long[] ORDINARY = {80_000_000, 3200};
-    /** the same for raw frames, which OnePlus's camera takes this long as well */
-    private static final long[] RAW_DARK = {110_000_000, 800};
-    private static final long[] RAW_BRIGHT = {50_000_000, 800};
     /** the engine's number for a series with darker frames */
     private static final String DARK_SERIES = "28";
     /**
@@ -75,7 +69,8 @@ public final class Photo {
     /** the photo that is being taken: made from raw frames, one of a fast series */
     private static volatile boolean fromRaw;
     private static volatile boolean fast;
-    private static volatile long[] dim;
+    /** null: the frames are never longer than the driver's */
+    private static volatile Kind kind;
     /** the exposure time for the next photo, 0 for the driver's own */
     private static volatile long exposure;
     private static double turning;
@@ -88,8 +83,8 @@ public final class Photo {
             return;
         }
         String mode = plan.get(PLANS[0] + "capture_mode");
-        dim = "night".equals(mode) ? NIGHT
-                : "common".equals(mode) || "aiHighPixel".equals(mode) ? ORDINARY : null;
+        boolean night = "night".equals(mode);
+        Kind next = night || "common".equals(mode) || "aiHighPixel".equals(mode) ? new Kind(false, night, false, false) : null;
         for (String prefix : PLANS) {
             String steps = plan.getOrDefault(prefix + "algolist", "");
             if (steps.contains(MERGE)) {
@@ -102,10 +97,11 @@ public final class Photo {
         raw = isRaw(plan.get(PLANS[0] + "request_format")) && !byDriver(plan, PLANS[0]);
         if (raw) {
             boolean darker = DARK_SERIES.equals(plan.get(PLANS[0] + "bracket_mode"));
-            boolean still = "0".equals(plan.getOrDefault(PLANS[0] + "asd_moving_object", "0"));
+            boolean moving = !"0".equals(plan.getOrDefault(PLANS[0] + "asd_moving_object", "0"));
             Raw.alike(!darker);
-            dim = still && darker ? RAW_DARK : RAW_BRIGHT;
+            next = new Kind(true, night, !darker, moving);
         }
+        kind = next;
         for (String prefix : PLANS) {
             if (isRaw(plan.get(prefix + "request_format"))) {
                 if (byDriver(plan, prefix)) {
@@ -192,29 +188,26 @@ public final class Photo {
 
     /** a preview frame's values, only valid during this call: in dim light the photo gets longer frames */
     public static void preview(CaptureResult frame) {
-        long[] limit = dim;
+        Kind kind = Photo.kind;
         long longer = 0;
         try {
             Raw.preview(frame);
-            Long time = limit == null ? null : frame.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-            Integer sensitivity = limit == null ? null : frame.get(CaptureResult.SENSOR_SENSITIVITY);
-            float[] turn = limit == null ? null : Values.get(frame, TURNING);
+            Long time = kind == null ? null : frame.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            Integer sensitivity = kind == null ? null : frame.get(CaptureResult.SENSOR_SENSITIVITY);
+            float[] turn = kind == null ? null : Values.get(frame, TURNING);
             if (time != null && sensitivity != null && turn != null) {
                 Float zoom = frame.get(CaptureResult.CONTROL_ZOOM_RATIO);
                 double now = Math.hypot(Math.hypot(turn[0], turn[1]), turn[2]);
                 turning = Math.max(now, turning * 0.9);
-                longer = longer(time, raw ? (int) (Raw.light() / time) : sensitivity, turning * Math.max(1, zoom == null ? 1 : zoom), limit);
+                Float focal = frame.get(CaptureResult.LENS_FOCAL_LENGTH);
+                Exposure.Limit limit = kind.raw ? Exposure.limit(focal == null ? 0 : focal, kind.night, kind.alike, kind.moving)
+                        : Exposure.byDriver(kind.night);
+                longer = Exposure.longer(kind.raw ? Raw.light() : (double) time * sensitivity, time,
+                        turning * Math.max(1, zoom == null ? 1 : zoom), limit);
             }
         } catch (RuntimeException e) {
             Log.w(Port.TAG, "preview values", e);
         }
         exposure = longer;
-    }
-
-    /** 0 if the frame is long enough */
-    static long longer(long time, int sensitivity, double turning, long[] limit) {
-        double longest = Math.min(limit[0], TURN / Math.max(turning, 1e-3) * 1e9);
-        double wanted = Math.min(longest, (double) time * sensitivity / limit[1]);
-        return wanted > time * 1.2 ? (long) wanted : 0;
     }
 }

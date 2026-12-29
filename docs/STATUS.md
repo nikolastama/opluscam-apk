@@ -7,6 +7,8 @@ Four levels, from strong to weak:
 - **emulator**: Google's Android emulator, which has no OnePlus driver
 - **no**: not tested
 
+**v0.4-beta (2026-12-29) has not run on a phone yet**, only on the PC and the emulator.
+
 **v0.3.1-beta (2026-12-28) was tried by hand on a OnePlus 15 (`CPH2749_17.0.1.203`, Android 17) from a fresh
 installation: it passed. The modes were not gone through one by one, so the table still says what was seen with v0.2-beta.
 No version with the new colour order has run on LineageOS yet.** To test all modes on
@@ -81,7 +83,19 @@ numbers below come from there, not from new photos.**
 | ultrawide | 3.46, now 3.51 | 0.22, the same |
 | tele | 2.54, now 2.59 | 0.27, now 0.25 |
 
-What changed, "before" being v0.2-beta:
+v0.4-beta against v0.3.1-beta, on the same six recordings. Noise is the spread in even places, in levels of 255; finest colour
+differences, and brightness at sizes of about 4 pixels:
+
+| Scene | Noise in brightness | Noise in colour | Contrast of details, distance as above |
+| --- | --- | --- | --- |
+| main lens, 1 | 0.10, the same (stock 0.20) | 0.25, now 0.22 (stock 0.30) | 0.08, now 0.06 |
+| main lens, 2 | 0.07, the same (stock 0.14) | 0.24, now 0.16 (stock 0.24) | 0.41, now 0.39 |
+| main lens at 2x | 0.31, now 0.23 (stock 0.24) | 0.28, now 0.25 (stock 0.27) | 0.07, now 0.04 |
+| main lens, cut to 3.5x | 0.21, now 0.16 (stock 0.17) | 0.19, now 0.16 (stock 0.28) | 0.07, now 0.03 |
+| ultrawide | 0.13, the same (stock 0.27) | 0.43, now 0.31 (stock 0.29) | 0.22, the same |
+| tele | 0.05, the same (stock 0.24) | 0.10, now 0.06 (stock 0.16) | 0.25, the same |
+
+What changed up to v0.3.1-beta, "before" being v0.2-beta:
 
 - **Main lens:** brighter middle tones, less brightening of dark scenes, more local contrast. Before they were used, the
   tone values were tried on groups of scenes that they were not taken from: 3.42 became 2.69 on average, over seven scenes.
@@ -90,7 +104,20 @@ What changed, "before" being v0.2-beta:
   17 % lower. Hard edges get no more of a glow than before.
 
 Tried and left out, because it was no better on other scenes: a sharpening filter learned from the stock camera's
-photos, other ways to enlarge at zoom, a colour correction, one rule for the brightness of all lenses.
+photos, other ways to enlarge at zoom, a colour correction, one rule for the brightness of all lenses, brightness
+that depends on the surroundings (2.58 against 2.59). Also:
+
+- **Merging raw frames at double resolution for zoom:** simulated with the sensor's measured noise and with known
+  movement, five frames were between 0.6 dB worse and 0.3 dB better than the ordinary merge, enlarged. Less noise is worth more: 2 to 4 dB.
+- **HDR gain maps:** the port's rule is about 0.1 stops from the stock camera's maps in 10 of 19 photos, and 0.2 to 0.8 in
+  the other nine. 171 rules from statistics of the picture were tried on groups of scenes that they were not fitted to. The best was
+  no better than what shuffled data gives.
+- **Colour casts:** many of our photos are a little yellower. Four ways to take that back made unseen scenes no better (2.88 to 2.93, against 2.89).
+- **Brightness:** never darkening a photo, or another weight for a tapped place, helps some scenes and harms others.
+
+Some pairs of photos differ in sharpness from place to place because the two cameras focused on different things.
+They say nothing about sharpness as a whole. Where both focused alike (main lens 1, ultrawide at 0.6x), details are as
+strong as in the stock camera's photo.
 
 - **Tele:** ours keeps fine structure that the stock camera smooths away, so it was not made more alike.
 - **Ultrawide:** the two photos of the scene don't match well enough for more.
@@ -98,16 +125,43 @@ photos, other ways to enlarge at zoom, a colour correction, one rule for the bri
 - **People, sunshine, strong greens and blues, moving things:** not compared. All scenes are from one evening and one
   room, so the main lens needs a check outdoors first of all.
 
+### Exposure of raw frames in v0.4-beta
+
+Read from the stock camera's photos: 33 to 42 ms with the main lens in a lit room, 59 to 67 ms at 2x and 3.5x in dim light,
+91 to 111 ms with the ultrawide, 100 ms with the tele. The port differed in two ways:
+
+- **Main lens at 2x and more in dim light:** once the preview's sensitivity was at its limit, the driver chose the photo's
+  exposure: 17 ms, against 59 ms in the stock camera. Now the port sets it, so these photos get up to four times the
+  light. That should halve the noise of the raw frames.
+- **Main lens at 1x:** up to 110 ms, now up to 67 ms and mostly 33 to 42. Things that move blur less, at the price of
+  more noise: there the port had less than the stock camera.
+
+Frames are at most 34 ms when the engine sees something move, and shorter when the phone is turning. **The times were only
+calculated: no photo has been taken with them yet.** Unit tests hold them within 20 % of the stock camera's.
+
 ## Open, by importance
 
-1. Run `device_test.py` on a OnePlus 15 with the present code, then on a custom ROM.
+1. Run `device_test.py` on a OnePlus 15 with the present code, then on a custom ROM. First of all, photos at 2x in dim light, and
+   of people indoors: these depend on the new exposure times. The log has them (`OplusCamPort`, "raw frame").
 2. Compare photos outdoors; more scenes with ultrawide and tele.
 3. A report from the phone (long-press the icon, **Report**) shows whether the driver offers more than is used: pictures with
    every pixel, two lenses at once, data of the lens stabiliser, Android's video stabilisation. These decide about
    better Hi-Res, Portrait and live photos.
-4. Stabilise the video of live photos with Android's gyroscope.
-5. OnePlus and OPPO had a programme for other apps, CameraUnit. Whether it still takes apps and knows the
+4. Develop Hi-Res from raw frames as well. In a scene taken both ways, the raw way kept 0.54 of the stock camera's finest contrast and
+   the driver's 0.34 (v0.2-beta), with less noise. Whether the engine does it in this mode can only be seen on the phone.
+5. Stabilise the video of live photos with Android's gyroscope.
+6. OnePlus and OPPO had a programme for other apps, CameraUnit. Whether it still takes apps and knows the
    OnePlus 15 could not be found out; only they can open what the driver keeps to itself.
+
+## Changes in v0.4-beta
+
+- Exposure times after the stock camera's, see above.
+- Zoom and front camera: sharpness and noise reduction work at the size of the sensor's pixels.
+- Main lens at 1x: finest details sharpened twice as much. In the one scene where both cameras focused alike (main lens 1), the
+  stock camera's contrast was 15 and 10 % higher in the two finest sizes (about 1 and 2 pixels), now 3 and 5 %, with the same noise.
+- Weaker dark and bright lines along hard edges: at most 10 of 255 levels at 1x, 19 before; 16 at 2x, 18 before (test picture).
+- Less fine noise in colours, most of all with the ultrawide and in dark parts.
+- The darker frames of a series keep their distance to the normal ones when the sensitivity is at its limit.
 
 ## Changes in v0.3.1-beta
 

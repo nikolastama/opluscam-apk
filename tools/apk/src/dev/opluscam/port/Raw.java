@@ -15,6 +15,7 @@ import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.concurrent.ConcurrentSkipListSet;
@@ -28,8 +29,10 @@ import java.util.concurrent.ConcurrentSkipListSet;
  * All alike. They are exposed like the preview, so that bright parts are not lost, and the engine learns
  * the gain, with which it brightens the picture itself.
  *
- * In dim light the exposure time is longer than the driver's for an ordinary app: less noise. Darker frames
- * are always exposed by hand, because the driver would apply their step to the frame after them as well.
+ * In dim light the exposure time is longer than the driver's for an ordinary app: less noise (Exposure.java).
+ * Where the preview has reached its highest sensitivity, the driver would take the photo with the preview's
+ * short time, at 2x with a quarter of the stock camera's light. Darker frames are always exposed by hand,
+ * because the driver would apply their step to the frame after them as well.
  * And the results of all frames get the values that the driver leaves out for an ordinary app.
  */
 public final class Raw {
@@ -52,21 +55,18 @@ public final class Raw {
     /** the driver's tone mapping for its gain */
     private static final CaptureResult.Key<byte[]> TONES =
             new CaptureResult.Key<>("org.quic.camera.gtminfo.OfflineGTMInfo", byte[].class);
-    /** exposure compensation counts in sixths */
-    private static final double STEPS = 6;
-    private static final int LOWEST_SENSITIVITY = 100;
     /** frames of one series are sent closer together than this */
     private static final long SERIES_NS = 1_500_000_000L;
 
     /** how the driver exposes and brightens the preview; light: time times sensitivity, before the gain */
-    private record Exposure(double light, long time, float gain, byte[] tones, boolean atLimit) {}
+    private record Preview(double light, long time, int sensitivity, float gain, byte[] tones, boolean atLimit) {}
 
-    /** a series, as it was planned: the preview when it began, null if the driver does it all */
-    private record Series(Exposure exposure, boolean alike) {}
+    /** a series, as it was planned: the preview when it began, null if the driver does it all; `longer` as in request() */
+    private record Series(Preview preview, boolean alike, long longer) {}
 
-    private static final Series BY_DRIVER = new Series(null, false);
+    private static final Series BY_DRIVER = new Series(null, false, 0);
 
-    private static volatile Exposure preview;
+    private static volatile Preview preview;
     private static volatile Series series = BY_DRIVER;  // the last one that began
     private static volatile boolean alike;
     private static volatile boolean running;
@@ -94,20 +94,20 @@ public final class Raw {
         Float gain = Values.get(frame, GAIN);
         if (time != null && sensitivity != null) {
             double light = (double) time * sensitivity * (boost == null ? 100 : boost) / 100;
-            // a photo can get brighter than a preview whose sensitivity has reached its limit
             boolean atLimit = boost != null && boost > 110;
-            preview = new Exposure(light, time, gain == null ? 1 : gain, Values.get(frame, TONES), atLimit);
+            preview = new Preview(light, time, sensitivity, gain == null ? 1 : gain, Values.get(frame, TONES), atLimit);
         }
     }
 
     /** a normal frame's light */
     static double light() {
-        Exposure e = preview;
-        return e == null ? 0 : light(e, alike);
+        Preview p = preview;
+        return p == null ? 0 : light(p, alike);
     }
 
-    private static double light(Exposure e, boolean alike) {
-        return alike ? e.light : e.light * e.gain;
+    private static double light(Preview p, boolean alike) {
+        double light = alike ? p.light : p.light * p.gain;
+        return p.atLimit ? Exposure.atLimit(light) : light;
     }
 
     /** a photo begins: its frames are a series of their own, however soon they follow the last one's */
@@ -139,7 +139,7 @@ public final class Raw {
         return series;
     }
 
-    /** one frame of a series, just before it is sent; `longer`: its exposure time in ns, 0 for the usual */
+    /** one frame of a series, just before it is sent; `longer`: exposure time in ns, 0 for the usual. The first one's counts. */
     static void request(CaptureRequestBuilderProxy request, long longer) {
         Integer step = (Integer) request.getParameter(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION);
         Object mode = request.getParameter(CaptureRequest.CONTROL_AE_MODE);
@@ -153,32 +153,26 @@ public final class Raw {
             return;
         }
         if (!more) {
-            series = new Series(preview, alike);
+            series = new Series(preview, alike, longer);
         }
         sent = now;
-        Exposure e = series.exposure;
-        boolean alike = series.alike;
+        Preview p = series.preview;
         int darker = step == null ? 0 : step;
-        boolean byHand = e != null && (darker < 0 || !e.atLimit && (alike || longer > 0));
+        boolean byHand = p != null && (darker < 0 || series.alike || series.longer > 0 || p.atLimit);
+        if (!more && p != null) {
+            Log.i(Port.TAG, String.format(Locale.ROOT, "raw frames: %s, up to %.1f ms, the preview had %.1f ms, sensitivity %d%s",
+                    byHand ? "by hand" : "by the driver", Math.max(series.longer, p.time) / 1e6, p.time / 1e6, p.sensitivity,
+                    p.atLimit ? " (its limit)" : ""));
+        }
         request.setParameter(CaptureRequest.CONTROL_AE_MODE,
                 byHand ? CaptureRequest.CONTROL_AE_MODE_OFF : CaptureRequest.CONTROL_AE_MODE_ON);
         if (byHand) {
-            long[] exposure = exposure(light(e, alike) * Math.pow(2, darker / STEPS), Math.max(longer, e.time), e.time);
+            long[] exposure = Exposure.frame(light(p, series.alike), Math.max(series.longer, p.time), p.time,
+                    p.atLimit ? p.sensitivity : Integer.MAX_VALUE, darker);
+            Log.i(Port.TAG, String.format(Locale.ROOT, "raw frame: %.1f ms, sensitivity %d, step %d", exposure[0] / 1e6, exposure[1], darker));
             request.setParameter(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure[0]);
             request.setParameter(CaptureRequest.SENSOR_SENSITIVITY, (int) exposure[1]);
         }
-    }
-
-    /**
-     * {time in ns, sensitivity} that give this light: a low sensitivity has the least noise. The time is a
-     * multiple of the preview's, which the driver has fitted to the flicker of lamps.
-     */
-    static long[] exposure(double light, long longest, long usual) {
-        double time = Math.min(longest, light / LOWEST_SENSITIVITY);
-        if (usual > 0 && time > usual) {
-            time -= time % usual;
-        }
-        return new long[] {Math.round(time), Math.round(light / time)};
     }
 
     /** whether the photo that began at this time was made from raw frames */
@@ -273,11 +267,11 @@ public final class Raw {
                 Values.set(data, CaptureResult.COLOR_CORRECTION_TRANSFORM, colours);
             }
         }
-        Exposure e = series.exposure;
-        if (series.alike && e != null && !e.atLimit) {
-            Values.set(data, GAIN, e.gain);
-            if (e.tones != null) {
-                Values.set(data, TONES, e.tones);
+        Preview p = series.preview;
+        if (series.alike && p != null) {
+            Values.set(data, GAIN, p.gain);
+            if (p.tones != null) {
+                Values.set(data, TONES, p.tones);
             }
         }
     }

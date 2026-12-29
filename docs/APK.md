@@ -69,12 +69,14 @@ OnePlus's HEIF converter and writer need Android's internals; the Java HEIF path
 ### From raw frames to a photo
 
 1. The camera sends the engine's series of raw frames. `Raw.java` sets their exposure: normal frames get the
-   light that the driver gives the stock camera, with a longer exposure time in dim light; darker ones are
-   exposed by hand. The results get the values that the engine looks for: step, gain, colours, zoom.
+   light that the driver gives the stock camera. How long they are exposed in dim light depends on the lens, on how
+   still the phone is held, and on whether something moves (`Exposure.java`, after the times that the stock camera
+   chose). Darker ones are exposed by hand. The results get the values that the engine looks for: step, gain, colours, zoom.
 2. OnePlus's engine merges the frames into a 10-bit picture (`libarcsoft_turbo_hdr_raw.so` and others).
 3. The engine hands that picture to the camera service for the last step. `native.py` changes the engine's
    library so that it asks `libport_isp.so` instead, which is built from `isp/`. It never talks to the real
-   service. The step takes about 0.1 s: crop and zoom, noise, tones, sharpness and
+   service. The step takes about 0.1 s: crop and zoom, noise in brightness and
+   colour, tones, sharpness (where a photo is enlarged, between pixels of the sensor instead of the file) and
    local contrast (values for the main lens in `MAIN`), 8 bits without banding.
 4. The engine does the rest: faces, filters, depth, watermark, JPEG.
 
