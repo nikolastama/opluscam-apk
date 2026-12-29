@@ -6,7 +6,7 @@ OnePlus's camera app, its SDK, its processing engine and the engine's models, pa
 called `dev.opluscam.app`. It installs next to the stock camera and needs no other OnePlus package.
 
 **Status: experimental.** v0.2-beta works on a OnePlus 15 with the stock firmware (ColorOS, Android 17, locked
-bootloader). On LineageOS its pictures are blue: v0.3-beta fixes that, but has not run on a phone yet. [What was tested, and how](docs/STATUS.md).
+bootloader). On LineageOS its pictures are blue: v0.3 should fix that, but has not been tried there yet. [What was tested, and how](docs/STATUS.md).
 
 ## Requirements
 
@@ -50,7 +50,7 @@ Android keeps some things for the system's own camera, and no app can change tha
 Photos from raw frames were matched to the stock camera's indoors, by lamp light and window light. Sunshine was
 not compared yet.
 
-Not tested yet: custom ROMs with the present version, the first start after a completely fresh installation, and Portrait with a real
+Not tested yet: custom ROMs with the present version, and Portrait with a real
 person. Underwater mode was only opened.
 
 ## Build

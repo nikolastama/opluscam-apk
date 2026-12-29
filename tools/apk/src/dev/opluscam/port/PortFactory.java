@@ -23,8 +23,13 @@ public class PortFactory extends AppComponentFactory {
     @Override
     public Activity instantiateActivity(ClassLoader cl, String name, Intent intent)
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
-        if (name.startsWith("com.oplus.camera.") && Check.problem() != null) {
-            return new Check.Notice();
+        if (name.startsWith("com.oplus.camera.")) {
+            if (Check.problem() != null) {
+                return new Check.Notice();
+            }
+            if (Check.mustAsk()) {
+                return new Check.Ask();
+            }
         }
         return super.instantiateActivity(cl, name, intent);
     }

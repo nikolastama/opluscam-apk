@@ -7,7 +7,9 @@ Four levels, from strong to weak:
 - **emulator**: Google's Android emulator, which has no OnePlus driver
 - **no**: not tested
 
-**v0.3-beta (2026-12-28, its changes are listed at the end) has not run on a phone yet.** To test all modes on
+**v0.3.1-beta (2026-12-28) was tried by hand on a OnePlus 15 (`CPH2749_17.0.1.203`, Android 17) from a fresh
+installation: it passed. The modes were not gone through one by one, so the table still says what was seen with v0.2-beta.
+No version with the new colour order has run on LineageOS yet.** To test all modes on
 one: `python3 tools/apk/device_test.py --out out/device`. It writes a table of all
 modes that the camera offers there, also of those that nobody has looked at so far.
 
@@ -41,7 +43,7 @@ camera driver keep the function for the system's camera ([why](APK.md#what-still
 
 | | Result | Tested |
 | --- | --- | --- |
-| ColorOS, Android 17 | works (v0.2-beta) | phone |
+| ColorOS, Android 17 | works | phone: `CPH2745` 11.C.86 (v0.2-beta), `CPH2749` 17.0.1.203 (v0.3.1-beta) |
 | OxygenOS, other regions | the same driver and the same files in the APK; region settings are read from the ROM | no |
 | LineageOS 24 (its own camera driver files are OnePlus's) | v0.2-beta: a user reported **blue pictures**. The engine took red for blue, see below. Fixed on 2026-12-28 | PC: OnePlus's engine library with buffers described as LineageOS does; not on a phone |
 | Other custom ROMs with OnePlus's camera driver | **v0.2-beta can't start** where the class `OplusFeatureConfigManager` is missing (LineageOS has it). Fixed: with no OnePlus part in the system at all, the app, the engine's libraries and the camera's screen start | emulator, Android 16; not with a camera driver |
@@ -106,6 +108,13 @@ photos, other ways to enlarge at zoom, a colour correction, one rule for the bri
 4. Stabilise the video of live photos with Android's gyroscope.
 5. OnePlus and OPPO had a programme for other apps, CameraUnit. Whether it still takes apps and knows the
    OnePlus 15 could not be found out; only they can open what the driver keeps to itself.
+
+## Changes in v0.3.1-beta
+
+- v0.3-beta said "needs OnePlus's own camera driver" on every phone, also on a OnePlus 15: it looked for the driver's
+  values in Android's common list, but each camera has a list of its own. A OnePlus 15 is never kept out now.
+- First start of a fresh installation: the app asks for photos, videos and the microphone. OnePlus's code doesn't, since
+  the ROM gives these to its own camera, and it stopped with "Turn on Photos & videos permission".
 
 ## Changes in v0.3-beta
 
