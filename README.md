@@ -5,8 +5,9 @@
 OnePlus's camera app, its SDK, its processing engine and the engine's models, packed into a single app
 called `dev.opluscam.app`. It installs next to the stock camera and needs no other OnePlus package.
 
-**Status: experimental.** v0.3.1-beta works on a OnePlus 15 with the stock firmware (ColorOS, Android 17, locked
-bootloader). v0.4-beta changes how photos are exposed and sharpened, and has not run on a phone yet. Pictures were blue on LineageOS up to v0.2-beta. That should be fixed, but nobody has confirmed it on
+**Status: experimental.** v0.5-beta works on a OnePlus 15 with the stock firmware (ColorOS, Android 17, locked
+bootloader) in Photo, Night and Portrait, indoors in dim light; its other modes have not been tried. Night and dim
+photos now use OnePlus's Super Night merge. Pictures were blue on LineageOS up to v0.2-beta. That should be fixed, but nobody has confirmed it on
 such a phone yet. [What was tested, and how](docs/STATUS.md).
 
 ## Requirements
@@ -17,7 +18,7 @@ such a phone yet. [What was tested, and how](docs/STATUS.md).
 
 ## Install
 
-1. Download the APK (about 1.1 GB) from [Releases](../../releases).
+1. Download the APK (about 1.3 GB) from [Releases](../../releases).
 2. Open it on the phone and allow the installation from this source.
 3. Open **OplusCam**, grant the permissions, and choose the gallery app that should open your photos. To
    change it later, long-press the app's icon and tap **Gallery app**.

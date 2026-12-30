@@ -7,7 +7,7 @@ Four levels, from strong to weak:
 - **emulator**: Google's Android emulator, which has no OnePlus driver
 - **no**: not tested
 
-**v0.4-beta (2026-12-29) itself has not run on a phone.** The code after it, with the Super Night merge, has: on 2026-12-30, on a
+**v0.5-beta (2026-12-30), with the Super Night merge, is the only release.** Its code ran on 2026-12-30 on a
 OnePlus 15 (`CPH2749_17.0.1.203`), indoors in dim light, in Photo, Night and Portrait. The other modes were not tried with it.
 
 **v0.3.1-beta (2026-12-28) was tried by hand on a OnePlus 15 (`CPH2749_17.0.1.203`, Android 17) from a fresh
