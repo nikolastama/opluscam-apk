@@ -24,7 +24,7 @@ camera driver keep the function for the system's camera ([why](APK.md#what-still
 | --- | --- | --- | --- | --- |
 | Photo, all lenses | raw frames merged, developed by a camera service | the same merge, developed on the GPU | no frames with two exposures at once: less detail in very bright parts at 1x (*driver*) | phone |
 | Ultra HDR | gain map, half the photo's rows and columns | the same size since 2026-12-28, a quarter before | none in Long exposure | phone (before), PC (file layout) |
-| Night | raw merge | the same | | phone |
+| Night | Super Night merge of raw frames | the same since 2026-12-30, the daytime merge before | | **not yet** (before: phone) |
 | Portrait | depth from two lenses | depth from one lens | rear: blurs only behind people (*driver*) | phone, not with a real person |
 | Hi-Res | 50 megapixels | enlarged from 12 | less detail (*driver*) | phone |
 | Master, DNG | 10-bit, own tones; raw | 8-bit, driver's tones; raw | (*driver*) | phone |
@@ -139,18 +139,27 @@ Read from the stock camera's photos: 33 to 42 ms with the main lens in a lit roo
 Frames are at most 34 ms when the engine sees something move, and shorter when the phone is turning. **The times were only
 calculated: no photo has been taken with them yet.** Unit tests hold them within 20 % of the stock camera's.
 
+### Super Night merge
+
+Until v0.4-beta the port told the engine that every raw photo was a daytime one from a tripod, and left the Super Night
+library out of the APK. The stock camera used that library in all three photos of which there is a log. Now the engine's
+own choice stands and the library is in the APK. **No photo has been taken with it yet.** In a photo's log, `ARC_TFRSN_Process`
+shows that it ran.
+
 ## Open, by importance
 
-1. Run `device_test.py` on a OnePlus 15 with the present code, then on a custom ROM. First of all, photos at 2x in dim light, and
+1. Take dim photos with every lens, Photo and Night: the log must have `ARC_TFRSN_Process`, and the last step (`isp/`), which
+   was matched to the daytime merge, may need other values.
+2. Run `device_test.py` on a OnePlus 15 with the present code, then on a custom ROM. First of all, photos at 2x in dim light, and
    of people indoors: these depend on the new exposure times. The log has them (`OplusCamPort`, "raw frame").
-2. Compare photos outdoors; more scenes with ultrawide and tele.
-3. A report from the phone (long-press the icon, **Report**) shows whether the driver offers more than is used: pictures with
+3. Compare photos outdoors; more scenes with ultrawide and tele.
+4. A report from the phone (long-press the icon, **Report**) shows whether the driver offers more than is used: pictures with
    every pixel, two lenses at once, data of the lens stabiliser, Android's video stabilisation. These decide about
    better Hi-Res, Portrait and live photos.
-4. Develop Hi-Res from raw frames as well. In a scene taken both ways, the raw way kept 0.54 of the stock camera's finest contrast and
+5. Develop Hi-Res from raw frames as well. In a scene taken both ways, the raw way kept 0.54 of the stock camera's finest contrast and
    the driver's 0.34 (v0.2-beta), with less noise. Whether the engine does it in this mode can only be seen on the phone.
-5. Stabilise the video of live photos with Android's gyroscope.
-6. OnePlus and OPPO had a programme for other apps, CameraUnit. Whether it still takes apps and knows the
+6. Stabilise the video of live photos with Android's gyroscope.
+7. OnePlus and OPPO had a programme for other apps, CameraUnit. Whether it still takes apps and knows the
    OnePlus 15 could not be found out; only they can open what the driver keeps to itself.
 
 ## Changes in v0.4-beta
