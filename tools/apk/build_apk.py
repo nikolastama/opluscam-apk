@@ -31,13 +31,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-sys.path[:0] = [str(HERE), str(HERE.parent)]
+sys.path[:0] = [str(HERE), str(HERE.parent), str(HERE / 'lab')]
 import app_blobs as A  # noqa: E402
 import build_module as M  # noqa: E402
 import code_patches as C  # noqa: E402
 import guard as G  # noqa: E402
 import native as N  # noqa: E402
 import patches as P  # noqa: E402
+import probe  # noqa: E402
 
 LIB = 'lib/arm64-v8a/'
 DATE = (1981, 1, 1, 1, 1, 2)
@@ -77,6 +78,7 @@ def patch_code(args, dump, sdk, work):
             C.ten_bit_readers,
             C.one_lens_portrait, C.photo_plan, C.raw_results, C.hdr_sessions, C.raw_colours, C.photo_streams, C.no_statistics,
             C.driver_flash, C.plain_time_lapse, C.high_speed_readers,
+            *([probe.probe_calls] if args.probe else []),
         ]),
         'app': (M.src(dump, M.APK_SRC), [
             *app, *port, C.vendor_data, C.refused_calls, C.hdr_photos, C.any_gallery, C.no_embedded_gallery, C.plain_live_photo,
@@ -116,8 +118,8 @@ def platform(sdk):
 CODE = {'stubs': 'stubs.jar', 'sdk': 'sdk.jar', 'app': 'app.apk'}
 
 
-def compile_port(sdk, work):
-    """the port's own classes as a dex file"""
+def compile_port(sdk, work, lab=False):
+    """the port's own classes as a dex file; lab: with the probe"""
     android = platform(sdk) / 'android.jar'
     tools = newest((sdk / 'build-tools').iterdir())
     classes, out = work / 'classes', work / 'portdex'
@@ -125,7 +127,7 @@ def compile_port(sdk, work):
     M.run(
         shutil.which('javac') or 'javac', '-nowarn', '-XDignore.symbol.file', '-source', '17', '-target', '17',
         '-encoding', 'utf-8', '-cp', android, '-sourcepath', HERE / 'stubs', '-d', classes,
-        *sorted((HERE / 'src').rglob('*.java')),
+        *sorted((HERE / 'src').rglob('*.java')), *(sorted((HERE / 'lab').rglob('*.java')) if lab else ()),
     )
     M.run(
         'java', '-cp', tools / 'lib/d8.jar', 'com.android.tools.r8.D8', '--release', '--min-api', '34',
@@ -283,11 +285,13 @@ RAW_STREAMS = {'raw_output', 'raw16_output', 'capture_raw', 'capture_raw_mfnr'}
 IMAGE_STREAMS = {'capture', 'capture_yuv'}
 # see image_streams()
 REFUSED = {'capture_meta', 'preview_in_preview', 'capture_raw10_dol', 'capture_raw_dol', 'capture_raw10_fullsize'}
+# of these, the ones with two exposures: `--probe streams` asks for them
+TWO_EXPOSURES = {'capture_raw10_dol', 'capture_raw_dol'}
 # Portrait: these measure depth for the picture of `rear_main`, see Portrait.java
 DEPTH_CAMERAS = {'rear_wide', 'rear_ultra_wide', 'rear_wide_master'}
 
 
-def image_streams(case, streams):
+def image_streams(case, streams, two_exposures=False):
     """One mode's streams without those that an ordinary app can't use.
 
     `capture_meta`: in this private stream the driver hands OnePlus's own app the settings of each photo
@@ -297,8 +301,11 @@ def image_streams(case, streams):
     for it, and never finishes a photo after they were asked for.
     The raw streams with two exposures or with every pixel of the sensor: for the system's camera only.
 
-    Where the driver develops the photos, each camera gets an image stream instead of raw ones."""
-    pairs = [pair for stream in streams for pair in stream.items() if stream.keys().isdisjoint(REFUSED)]
+    Where the driver develops the photos, each camera gets an image stream instead of raw ones.
+
+    two_exposures: only for the probe (lab/), and only where the engine merges raw frames."""
+    wanted = TWO_EXPOSURES if two_exposures and not case.startswith((*DRIVER_CASES, 'portrait_')) else set()
+    pairs = [pair for stream in streams for pair in stream.items() if stream.keys().isdisjoint(REFUSED - wanted)]
     # a raw stream of the whole zoom range shows the main camera only: one for each camera
     pairs = [(kind, one) for kind, camera in pairs
              for one in (GROUPS.get(camera, (camera,)) if kind in ('raw_output', 'raw16_output') else (camera,))]
@@ -314,14 +321,14 @@ def image_streams(case, streams):
     return [{kind: camera} for kind, camera in pairs]
 
 
-def stream_config(d):
+def stream_config(d, two_exposures=False):
     """OnePlus's list of streams for each camera mode, changed by image_streams()"""
     text = d.decode('utf-8')
     head, name, rest = text.partition('"usecase_info"')
     end = re.search(r'\n\s*\}', rest).start()
     cases, n = re.subn(
         r'"(\w+)"\s*:\s*(\[[^\]]*\])',
-        lambda m: f'"{m[1]}":{json.dumps(image_streams(m[1], json.loads(m[2])))}',
+        lambda m: f'"{m[1]}":{json.dumps(image_streams(m[1], json.loads(m[2]), two_exposures))}',
         rest[:end],
     )
     text = head + name + cases + rest[end:]
@@ -329,6 +336,8 @@ def stream_config(d):
     text, lenses = re.subn(r'("mode_cameraType_sensor_number"\s*:\s*)\{[^}]*\}[^\n]*\n\s*\}', r'\1{}', text)
     if n != len(json.loads(text)['usecase_info']) or 'capture_meta":' in cases or lenses != 1:
         raise ValueError('the lists of streams look different')
+    if two_exposures and not any(f'"{kind}"' in cases for kind in TWO_EXPOSURES):
+        raise ValueError('no mode has a stream with two exposures: the probe would test nothing')
     return text.encode('utf-8')
 
 
@@ -343,17 +352,17 @@ def master_tones(d):
     return text
 
 
-def data_bytes(p):
+def data_bytes(p, two_exposures=False):
     d = p.read_bytes()
     if p.name in ('SimTool_Master.ini', 'SimTool_Photo_Master.ini'):
         return master_tones(d)
     if p.name == 'camera_unit_config':
-        return stream_config(d)
+        return stream_config(d, two_exposures)
     # DSP programs are signed, so they stay as they are
     return N.convert(d) if p.suffix == '.so' and 'rfsa' not in p.parts else d
 
 
-def package(native, names, data):
+def package(native, names, data, two_exposures=False):
     """({file below lib/: bytes}, the list that Port.link() reads)
 
     Android's installer unpacks lib/*.so, so the data files go there too, as lib<content>.so: no
@@ -362,7 +371,7 @@ def package(native, names, data):
     files, links = dict(native), []
     links += [(n, f'odm/lib64/{names.get(n, n)}') for n in native]
     for path, p in data:
-        d = data_bytes(p)
+        d = data_bytes(p, two_exposures)
         n = f'lib_{hashlib.sha256(d).hexdigest()[:16]}.so'
         files[n] = d
         links.append((n, path))
@@ -467,6 +476,8 @@ def rebuild(sdk, base, work):
         old = N.VENDOR_DATA + b'_process/'
         if any(old in src.read(n) for n in src.namelist() if re.fullmatch(r'classes\d*\.dex', n)):
             raise ValueError(f'{base} is from before vendor_data() in code_patches.py: build it from the firmware once')
+        if any(probe.PROBE.encode() in src.read(n) for n in src.namelist() if re.fullmatch(r'classes\d*\.dex', n)):
+            raise ValueError(f'{base} is a build with the probe: nothing else may be made from it')
         # the same libraries as from the firmware, under the names that Android unpacks
         names = dict(reversed(x.split('\t')) for x in src.read('assets/port_files').decode().splitlines())
         for n in ISP_NEEDS:
@@ -505,11 +516,15 @@ def main():
     ap.add_argument('--ks-alias', required=True)
     ap.add_argument('--keep-code', action='store_true', help='reuse the patched app and SDK of the last run')
     ap.add_argument('--no-apk', action='store_true', help='stop before the APK is put together')
+    ap.add_argument('--probe', choices=('tags', 'streams'),
+                    help='LAB ONLY, not for release: with the probe of lab/README.md; streams: also ask for raw frames with two exposures')
     args = ap.parse_args()
+    if args.probe and args.base:
+        ap.error('--probe changes the SDK: it needs --dump')
     if not args.no_apk and not os.environ.get('OPLUS_CAMERA_KS_PASS'):
         ap.error('set the keystore password in OPLUS_CAMERA_KS_PASS')
     out, sdk, args.keystore = args.out.resolve(), args.sdk.resolve(), args.keystore.resolve()
-    final = out / 'OplusCam-experimental.apk'
+    final = out / (f'OplusCam-LAB-probe-{args.probe}.apk' if args.probe else 'OplusCam-experimental.apk')
     if args.base:
         # a folder of its own: work/ may hold the only copy of the patched app
         work = out / 'rebuild'
@@ -523,7 +538,8 @@ def main():
     if not args.dump or not args.apktool:
         ap.error('--dump and --apktool, or --base')
     dump, args.apktool = args.dump.resolve(), args.apktool.resolve()
-    work = out / 'work'
+    # a folder of its own: --keep-code must never put the probe's code into an ordinary APK
+    work = out / ('work-probe' if args.probe else 'work')
     if args.keep_code and not all((work / c).is_file() for c in CODE.values()):
         ap.error('--keep-code: no finished code from an earlier run')
     for old in work.iterdir() if work.is_dir() else ():
@@ -532,7 +548,7 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
 
     print('[1/4] code')
-    port_dex = compile_port(sdk, work)
+    port_dex = compile_port(sdk, work, lab=bool(args.probe))
     if not args.keep_code:
         patch_code(args, dump, sdk, work)
 
@@ -543,7 +559,7 @@ def main():
     print(f'  {len(native)} libraries; left out, they need Android internals: {" ".join(lost)}')
 
     print('[3/4] data')
-    files, links = package(native, names, data_files(dump, blobs))
+    files, links = package(native, names, data_files(dump, blobs), args.probe == 'streams')
     print(f'  {links.count(10)} files, {len(files)} different, {sum(map(len, files.values())) >> 20} MB')
     if args.no_apk:
         return

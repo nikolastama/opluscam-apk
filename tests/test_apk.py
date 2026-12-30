@@ -14,6 +14,7 @@ import build_apk as B  # noqa: E402
 import code_patches as C  # noqa: E402
 import guard as G  # noqa: E402
 import native as N  # noqa: E402
+import probe  # noqa: E402
 
 MANIFEST = """<manifest package="com.oplus.camera"><permission android:name="com.oplus.camera.permission.X"/>
 <queries><provider android:authorities="com.another.app"/></queries>
@@ -185,6 +186,34 @@ class Camera(Tree):
             method('onCaptureCompleted', '    return-void\n', 'La;Lb;Landroid/hardware/camera2/TotalCaptureResult;)V'),
         )
         self.assertIn('.locals 9\n\n    invoke-static {p3}, Ldev/opluscam/port/Raw;->result(', t)
+
+    def test_probe(self):
+        """the lab's calls come after the port's own, and only with --probe"""
+        result = 'La;Lb;Landroid/hardware/camera2/TotalCaptureResult;)V'
+        device = f'{SDK}producer/device/Camera2Impl'
+        self.smali(f'{device}$CaptureCallback.smali', method('onCaptureCompleted', '    return-void\n', result))
+        C.raw_results(self.root)
+        self.test_photo()
+        probe.probe_calls(self.root)
+
+        def text(name):
+            return (self.root / f'smali/{name}.smali').read_text()
+
+        t = text(device)
+        self.assertEqual((t.count('Probe;->photo('), t.count('Probe;->preview(')), (2, 2))
+        for part in t.split('Probe;->photo(')[:-1]:
+            self.assertIn('Photo;->request(', part)
+        self.assertRegex(t, r'\{v13\}, Ldev/opluscam/port/Probe;->photo\([^\n]*\n\n    invoke-virtual \{v13\}')
+        for name, own, call in ((f'{SDK}consumer/apsAdapter/APSClient', 'Photo;->plan(', 'plan'), (f'{device}$6', 'Photo;->preview(', 'seen'),
+                                (f'{device}$CaptureCallback', 'Raw;->result(', 'taken')):
+            t = text(name)
+            self.assertEqual(t.count(f'Probe;->{call}('), 1)
+            self.assertLess(t.index(own), t.index('Probe;'))
+        java = (ROOT / 'tools/apk/lab' / C.PORT / 'Probe.java').read_text('utf-8')
+        for call in ('plan', 'preview', 'photo', 'seen', 'taken'):
+            self.assertIn(f'public static void {call}(', java)
+        for p in (ROOT / 'tools/apk/src').rglob('*.java'):
+            self.assertNotRegex(p.read_text('utf-8'), r'Probe\.(plan|preview|photo|seen|taken)\(|ProbeFile')
 
     def test_one_curve_in_two_places(self):
         """Hdr.java takes back the curve that isp/develop.cpp applies"""
@@ -368,6 +397,13 @@ class Camera(Tree):
         self.assertEqual(
             kinds('ai_high_pixel_case', ('raw16_output', 'rear_main'), ('capture', 'rear_main')), [('capture', 'rear_main')])
         self.assertIn(('raw16_output', 'rear_tele'), kinds('professional_case', ('raw16_output', 'rear_sat')))
+
+    def test_two_exposures_only_for_the_probe(self):
+        streams = [{'preview': 'rear_sat'}, {'capture_raw10_dol': 'rear_sat'}, {'capture_meta': 'rear_sat'}]
+        self.assertEqual(B.image_streams('sat_photo_case', streams), streams[:1])
+        self.assertEqual(B.image_streams('sat_photo_case', streams, True), streams[:2])
+        for case in ('portrait_x', 'professional_case'):
+            self.assertEqual(B.image_streams(case, streams, True), streams[:1])
 
     def test_masters_look(self):
         d = b'LMT = 1\nODT = 1\nSAT = 1\nLMT = 1\nODT = 1\n'
