@@ -47,11 +47,10 @@ ENGINE = ('libAlgoInterface.so', 'libAlgoProcess.so', 'libAPSClient-cmd-jni.so')
 NOT_CAMERA_DSP = ('lhdc_', 'nlc_', 'libktveffect', 'libtfadsp')
 # QNN's recorder for debugging; nothing names it
 DEBUG_LIBS = ('libQnnSaver.so',)
-# steps that this port never runs, with their models: Hi-Res and Long exposure from raw frames, the merges that
-# take the darkest frame as the pattern (all in Photo.java), depth from two lenses (Portrait.java)
+# steps that this port never runs, with their models: Hi-Res and Long exposure from raw frames (Photo.java),
+# depth from two lenses (Portrait.java)
 UNUSED_LIBS = {
     'libOPAlgoCamHybridRaw.so', 'libhybridraw_tuningparams.so', 'libremosaic_wrapper.so',
-    'libarcsoft_turbo_fusion_raw_super_night.so', 'libarcsoft_turbo_fusion_raw_portrait_super_night.so',
     'libarcsoft_long_exposure_capture.so',
     'libarcsoft_dualcam_bokeh_image.so', 'libarcsoft_dualcam_bokeh_preview.so', 'libarcsoft_dualcam_bokeh_api.so',
     'libhyperlapse.so',

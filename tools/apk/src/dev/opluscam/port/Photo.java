@@ -35,7 +35,8 @@ public final class Photo {
     /** the plan for its own way, a series of equal frames; the list of steps is the one it had last */
     private static final Map<String, String> MERGE_PLAN = Map.of(
             "feature_type", "48", "bracket_mode", "25", "multiframecnt", "5",
-            "mfsr_frame_count", "0", "precollect_frame_count", "4", "zsl_frame_cnt", "4", "scene_mode", "34");
+            "mfsr_frame_count", "0", "precollect_frame_count", "4", "zsl_frame_cnt", "4", "scene_mode", "34",
+            "turboraw_scene", "1");
     private static final Set<String> BY_DRIVER = Set.of(MASTER, "aiHighPixel", "longExposure");
     /** ApsConstant: noise reduction on ordinary images */
     private static final int FEATURE_YUV = 3;
@@ -56,13 +57,8 @@ public final class Photo {
     /** what decides how long the frames of a photo may be in dim light */
     private record Kind(boolean raw, boolean night, boolean alike, boolean moving) {}
 
-    /** the engine's number for a series with darker frames */
-    private static final String DARK_SERIES = "28";
-    /**
-     * The engine's number for a merge that keeps bright parts. In dim light it would choose others, which take
-     * the darkest frame as the pattern for the photo, unless the driver has a sensor mode that apps don't get.
-     */
-    private static final String HDR_SCENE = "4";
+    /** the engine's numbers for the series with darker frames: on a tripod, at night, at night with something moving */
+    private static final Set<String> DARK_SERIES = Set.of("7", "28", "29");
 
     private static volatile String mergeSteps = "aps_algo_" + MERGE;
     private static volatile boolean raw;
@@ -96,19 +92,16 @@ public final class Photo {
         }
         raw = isRaw(plan.get(PLANS[0] + "request_format")) && !byDriver(plan, PLANS[0]);
         if (raw) {
-            boolean darker = DARK_SERIES.equals(plan.get(PLANS[0] + "bracket_mode"));
+            boolean darker = DARK_SERIES.contains(plan.getOrDefault(PLANS[0] + "bracket_mode", ""));
             boolean moving = !"0".equals(plan.getOrDefault(PLANS[0] + "asd_moving_object", "0"));
             Raw.alike(!darker);
             next = new Kind(true, night, !darker, moving);
         }
         kind = next;
         for (String prefix : PLANS) {
-            if (isRaw(plan.get(prefix + "request_format"))) {
-                if (byDriver(plan, prefix)) {
-                    develop(plan, prefix);
-                } else {
-                    plan.replace(prefix + "turboraw_scene", HDR_SCENE);
-                }
+            // the engine's own turboraw_scene stays as it is: by it, dim photos get the Super Night merge
+            if (isRaw(plan.get(prefix + "request_format")) && byDriver(plan, prefix)) {
+                develop(plan, prefix);
             }
             if ("portrait".equals(plan.get(prefix + "capture_mode"))) {
                 Portrait.plan(plan, prefix);
